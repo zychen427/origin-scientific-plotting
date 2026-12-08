@@ -8,6 +8,7 @@ from ..app import mcp
 from ..labtalk_safe import windows_path, labtalk_name
 from ..origin_connection import graph_names, get_remembered_project_path, get_origin
 from .graph import create_graph
+from .graph_tasks import validate_graph_tasks
 from .research_workflows import graph_property_snapshot
 
 
@@ -57,10 +58,7 @@ def _batch_graphs_resumable_impl(tasks: list[dict], journal_path: str, resume: b
     The journal records graph creation, not project persistence; save the Origin
     project explicitly. A process crash can leave a partial graph.
     """
-    required={'graph_name','data_book','data_sheet','x_col','y_col'}
-    allowed=required|{'plot_type','y_error_col','z_col','title','template'}
-    if not tasks or len(tasks)>100 or any(not isinstance(t,dict) or not required<=set(t) or set(t)-allowed for t in tasks):
-        raise ValueError('Provide 1-100 valid graph tasks.')
+    validate_graph_tasks(tasks, message='Provide 1-100 valid graph tasks.')
     path=windows_path(journal_path,'journal_path')
     project_path=get_remembered_project_path()
     if not project_path:

@@ -174,7 +174,7 @@ def _com_book_sheet_names(o, book: str) -> list:
     return names
 
 
-def _find_source_column(o, book: str, short: str):
+def _find_source_column(o, book: str, short: str, sheet_number=None):
     """Locate a plot's source column ``<book>_<short>`` WITHOUT the deep
     all-pages + page.Layers COM traversal that can crash Origin on heavy
     projects. Uses the crash-safe shared ``sheet_names`` (LabTalk) + direct
@@ -182,7 +182,12 @@ def _find_source_column(o, book: str, short: str):
 
     Returns (sheet_name, y_index, x_index, col_object) or None.
     """
-    for sheet in (sheet_names(book) or _com_book_sheet_names(o, book)):
+    sheets = sheet_names(book) or _com_book_sheet_names(o, book)
+    if sheet_number is not None:
+        if not 1 <= sheet_number <= len(sheets):
+            return None
+        sheets = [sheets[sheet_number - 1]]
+    for sheet in sheets:
         ws = o.FindWorksheet(f"[{book}]{sheet}")
         if ws is None:
             continue
@@ -209,18 +214,32 @@ def _find_source_column(o, book: str, short: str):
     return None
 
 
-def find_plot_column(plot_name: str):
-    """COM Column object backing a plot named '<book>_<col short name>'.
+def split_dataset_name(plot_name: str):
+    """Origin qualifies datasets on non-first sheets with a one-based @ index."""
+    import re
 
-    Returns None when the plot name doesn't follow that pattern or no
-    matching column exists.
-    """
-    parts = plot_name.rsplit("_", 1)
-    if len(parts) != 2:
+    item = re.fullmatch(r"(.+)_([^_@]+)(?:@([1-9][0-9]*))?", plot_name)
+    if not item:
         return None
-    book, short_name = parts
-    found = _find_source_column(get_origin(), book, short_name)
-    return found[3] if found is not None else None
+    return item[1], item[2], int(item[3] or 1)
+
+
+def resolve_plot_column(plot_name: str):
+    parts = split_dataset_name(plot_name)
+    if parts is None:
+        return None
+    book, short, sheet_number = parts
+    found = _find_source_column(get_origin(), book, short, sheet_number)
+    if found is None:
+        return None
+    sheet, index, _, column = found
+    return {"book": book, "sheet": sheet, "column": index + 1, "short_name": short}, column
+
+
+def find_plot_column(plot_name: str):
+    """Return the exact column qualified by Origin's dataset name."""
+    found = resolve_plot_column(plot_name)
+    return found[1] if found else None
 
 
 def settle_new_plots(graph_name: str, expected_min_plots: int, timeout_s: float = 15.0) -> None:
@@ -460,44 +479,6 @@ def position_legend(graph_name: str, position: str) -> None:
 
 
 
-def _collect_xy(graph_name: str):
-    """(x, y) points of every non-error data plot, for legend placement.
-
-    Returns two parallel lists. Points whose X is unknown are dropped.
-    Best-effort: silently skips plots whose source columns can't be read.
-    """
-    o = get_origin()
-    xs, ys = [], []
-    for info in get_plot_info(graph_name):
-        if info["is_error"]:
-            continue
-        parts = info["name"].rsplit("_", 1)
-        if len(parts) != 2:
-            continue
-        book, short = parts
-        found = _find_source_column(o, book, short)
-        if found is None:
-            continue
-        sheet_name, y_idx, x_idx, _col = found
-        if y_idx is None:
-            continue
-        data = o.GetWorksheet(f"[{book}]{sheet_name}")
-        if not isinstance(data, (list, tuple)):
-            continue
-        for row in data:
-            try:
-                y = float(row[y_idx])
-            except (TypeError, ValueError, IndexError):
-                continue
-            try:
-                x = float(row[x_idx]) if x_idx is not None else None
-            except (TypeError, ValueError, IndexError):
-                x = None
-            xs.append(x)
-            ys.append(y)
-    return xs, ys
-
-
 def _corner_rect(values: dict, corner: str, pad: float = 0.03):
     """Data-coordinate rectangle the legend box occupies at a corner."""
     x_range = values["x_to"] - values["x_from"]
@@ -528,17 +509,15 @@ def choose_legend_corner_overlap(
     values = _read_legend_geometry(graph_name)
     if values is None:
         return fallback, 0
-    xs, ys = _collect_xy(graph_name)
-    points = [(x, y) for x, y in zip(xs, ys) if x is not None]
-    if not points:
-        return fallback, 0
     corners = ["top-right", "top-left", "bottom-right", "bottom-left"]
-    counts = {}
-    for corner in corners:
-        rx0, rx1, ry0, ry1 = _corner_rect(values, corner)
-        counts[corner] = sum(
-            1 for x, y in points if rx0 <= x <= rx1 and ry0 <= y <= ry1
-        )
+    from .plot_bindings import legend_overlap_counts
+    top_left = _corner_rect(values, "top-left")
+    bounds = (*top_left[:2], *_corner_rect(values, "top-right")[:2],
+              *top_left[2:], *_corner_rect(values, "bottom-left")[2:])
+    totals = legend_overlap_counts(graph_name, bounds)
+    if totals is None:
+        return fallback, 0
+    counts = dict(zip(corners, totals))
     fewest = min(counts.values())
     order = ([preferred] if preferred else []) + corners
     for corner in order:

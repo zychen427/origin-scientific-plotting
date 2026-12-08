@@ -12,6 +12,10 @@ from .tools import precise_excel  # noqa: F401
 from .tools import batch_workflows  # noqa: F401
 from .tools import research_workflows  # noqa: F401
 from .tools import spectrum_workflows  # noqa: F401
+from .tools import plot_bindings  # noqa: F401
+from .tools import text_annotations  # noqa: F401
+from .tools import spectrum_batch  # noqa: F401
+from .tools import spectrum_background  # noqa: F401
 from .tools import resumable  # noqa: F401
 from .tools import workflow_templates  # noqa: F401
 

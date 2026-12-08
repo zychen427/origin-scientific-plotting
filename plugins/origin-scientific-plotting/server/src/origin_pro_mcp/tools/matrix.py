@@ -2,6 +2,8 @@ import json
 import math
 
 from ..app import mcp
+from ..missing import is_origin_missing
+from ..originpro_native import NativeOrigin
 from ..origin_connection import (
     execute_labtalk,
     get_lt_str,
@@ -41,28 +43,6 @@ _MATRIX_TEMPLATES = {
     "heatmap": "HeatMap",  # cell heatmap + color scale
     "image": "image",      # image plot — continuous, NO color scale
 }
-
-# Origin stores a missing/empty cell as either a LARGE sentinel (~1.2e308) or
-# its small "unset" sentinel -1.23456789e-300 (live-confirmed: a fresh matrix
-# AND a cell written NaN via PutMatrix both read back as -1.23456789e-300). The
-# old `abs(v) >= 1e100` test only caught the large one, so empty/NaN cells
-# silently read back as a tiny number instead of null.
-_MISSING_MAGNITUDE = 1e100
-_ORIGIN_MISSING_SENTINEL = -1.23456789e-300
-
-
-def _is_missing_cell(v) -> bool:
-    """True when a GetMatrix value represents an Origin missing/empty cell:
-    NaN, the large (~1.2e308) sentinel, or the small -1.23456789e-300 sentinel.
-    Real 0.0 is NOT flagged (isclose against the tiny sentinel fails for 0)."""
-    if not isinstance(v, (int, float)):
-        return False
-    if isinstance(v, float) and math.isnan(v):
-        return True
-    if abs(v) >= _MISSING_MAGNITUDE:
-        return True
-    return math.isclose(v, _ORIGIN_MISSING_SENTINEL, rel_tol=1e-6)
-
 
 def _create_matrix_book(name: str) -> str:
     """Create a matrix book and return its actual (uniquified) name."""
@@ -160,20 +140,47 @@ def set_matrix_data(book_name: str, data: str) -> str:
     float_grid = []
     for i, row in enumerate(grid):
         frow = []
-        for v in row:
-            if v is None or (isinstance(v, float) and math.isnan(v)):
+        for j, value in enumerate(row):
+            if value is None or isinstance(value, float) and math.isnan(value):
                 frow.append(float("nan"))
                 continue
+            if isinstance(value, bool):
+                raise ValueError(f"Matrix row {i + 1}, column {j + 1} is boolean.")
             try:
-                frow.append(float(v))
-            except (TypeError, ValueError) as exc:
-                msg = f"Row {i + 1} contains non-numeric values; only numbers are supported."
-                raise ValueError(msg) from exc
+                numeric = float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Matrix row {i + 1}, column {j + 1} must contain a number.") from exc
+            if not math.isfinite(numeric) or is_origin_missing(numeric):
+                raise ValueError(f"Matrix row {i + 1}, column {j + 1} needs a finite number or null.")
+            frow.append(numeric)
         float_grid.append(frow)
-    if not get_origin().PutMatrix(target, float_grid):
-        msg = f"Origin rejected the matrix data for {target}."
-        raise ValueError(msg)
-    return f"Set {len(float_grid)}x{width} matrix in {target}"
+    origin = get_origin()
+    # OriginExt marshals matrices as columns, while traditional COM uses rows.
+    payload = [list(column) for column in zip(*float_grid)] if isinstance(origin, NativeOrigin) else float_grid
+    if not origin.PutMatrix(target, payload):
+        raise ValueError(f"Origin rejected the matrix data for {target}.")
+    actual = list(_read_matrix_rows(origin, target))
+    if len(actual) != len(float_grid) or any(len(row) != width for row in actual):
+        raise RuntimeError(f"Matrix {target} did not retain the requested dimensions after writing.")
+    for i, (expected_row, actual_row) in enumerate(zip(float_grid, actual), 1):
+        for j, (expected, value) in enumerate(zip(expected_row, actual_row), 1):
+            if math.isnan(expected):
+                matches = is_origin_missing(value)
+            else:
+                matches = not is_origin_missing(value) and math.isclose(expected, value, rel_tol=1e-13)
+            if not matches:
+                raise RuntimeError(f"Matrix {target} readback mismatch at row {i}, column {j}. Check for partial writes.")
+    return f"Set {len(float_grid)}x{width} matrix in {target} (readback verified)"
+
+
+def _read_matrix_rows(origin, target):
+    data = origin.GetMatrix(target)
+    if not isinstance(data, (list, tuple)):
+        mats = ", ".join(matrix_names()) or "(none)"
+        raise ValueError(f"Matrix {target} not found. Open matrices: {mats}.")
+    if any(not isinstance(vector, (list, tuple)) or len(vector) != len(data[0]) for vector in data):
+        raise RuntimeError(f"Origin reported an invalid rectangular matrix for {target}.")
+    return zip(*data) if isinstance(origin, NativeOrigin) else data
 
 
 @mcp.tool()
@@ -191,16 +198,9 @@ def get_matrix_data(book_name: str) -> str:
     """
     safe_book = labtalk_name(book_name, "book_name")
     target = require_matrix(safe_book)
-    data = get_origin().GetMatrix(target)
-    if not isinstance(data, (list, tuple)):
-        mats = ", ".join(matrix_names()) or "(none)"
-        msg = f"Matrix {target} not found. Open matrices: {mats}."
-        raise ValueError(msg)
-    rows = [
-        [None if _is_missing_cell(v) else v for v in row]
-        for row in data
-    ]
-    return json.dumps({"rows": rows})
+    data = _read_matrix_rows(get_origin(), target)
+    rows = [[None if is_origin_missing(value) else value for value in row] for row in data]
+    return json.dumps({"rows": rows}, allow_nan=False)
 
 
 @mcp.tool()

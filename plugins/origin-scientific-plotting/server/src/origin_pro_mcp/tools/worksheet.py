@@ -6,6 +6,8 @@ import os
 import re
 
 from ..app import mcp
+from ..output_file import new_output_file
+from ..worksheet_block import read_worksheet_block
 from ..missing import ORIGIN_MISSING, is_origin_missing
 from ..origin_connection import (
     activate_window,
@@ -119,19 +121,25 @@ def set_worksheet_data(
             for an Origin missing value: a gap, not interpolated.
         column_names: optional comma-separated names (e.g. "X,Y,Error").
     Returns success."""
+    return _write_worksheet_columns(book_name, sheet_name, columns, column_names)
+
+
+def _write_worksheet_columns(book_name, sheet_name, columns, column_names=""):
     o = get_origin()
     safe_book_name = labtalk_name(book_name, "book_name")
     safe_sheet_name = labtalk_name(sheet_name, "sheet_name")
     target = require_worksheet(safe_book_name, safe_sheet_name)
 
-    try:
-        cols = json.loads(columns)
-    except json.JSONDecodeError as exc:
-        msg = (
-            "columns must be a JSON array of arrays, e.g. [[1,2,3],[4,5,6]]. "
-            f"Parse error: {exc}"
-        )
-        raise ValueError(msg) from exc
+    cols = columns
+    if isinstance(columns, str):
+        try:
+            cols = json.loads(columns)
+        except json.JSONDecodeError as exc:
+            msg = (
+                "columns must be a JSON array of arrays, e.g. [[1,2,3],[4,5,6]]. "
+                f"Parse error: {exc}"
+            )
+            raise ValueError(msg) from exc
     if isinstance(cols, list) and cols and all(
         isinstance(x, (int, float)) and not isinstance(x, bool) for x in cols
     ):
@@ -147,7 +155,7 @@ def set_worksheet_data(
 
     # Validate every column and label before making the first data write.
     # COM may still fail during a write, so runtime failures report partial state.
-    missing_cells: list[tuple[int, int]] = []
+    has_missing = False
     prepared_columns = []
     for i, col_data in enumerate(cols):
         float_data = []
@@ -155,13 +163,16 @@ def set_worksheet_data(
             if isinstance(value, bool):
                 raise ValueError(f"Column {i + 1} row {r + 1} is boolean, not a numeric measurement.")
             if value is None:
-                missing_cells.append((i, r)); float_data.append(ORIGIN_MISSING); continue
+                has_missing = True
+                float_data.append(ORIGIN_MISSING)
+                continue
             try:
                 number = float(value)
             except (TypeError, ValueError, OverflowError) as exc:
                 raise ValueError(f"Column {i + 1} row {r + 1} is not numeric; no data was written.") from exc
             if math.isnan(number):
-                missing_cells.append((i, r)); float_data.append(ORIGIN_MISSING)
+                has_missing = True
+                float_data.append(ORIGIN_MISSING)
             elif not math.isfinite(number):
                 raise ValueError(f"Column {i + 1} row {r + 1} is infinite; no data was written.")
             else:
@@ -172,7 +183,7 @@ def set_worksheet_data(
     # originpro provides typed worksheet objects and direct column readback.
     # Keep the COM route for Origin missing sentinels until their conversion is
     # verified across supported Origin releases.
-    if not missing_cells:
+    if not has_missing:
         from ..originpro_backend import is_available as _originpro_available
         if _originpro_available():
             from ..originpro_backend import write_columns
@@ -187,19 +198,17 @@ def set_worksheet_data(
         if not accepted:
             raise ValueError(f"Origin rejected column {i + 1} of {target}; earlier columns may already have changed. Inspect the worksheet.")
 
-    if missing_cells:
-        # Origin 2026 COM accepts the documented missing sentinel directly.
-        # Verify the actual cells; do not report success after a partial write.
-        for col_idx in sorted({c for c, _ in missing_cells}):
-            rows = [r for c, r in missing_cells if c == col_idx]
-            first, last = min(rows), max(rows)
-            block = o.GetWorksheet(target, first, col_idx, last, col_idx)
-            if not isinstance(block, (tuple, list)) or len(block) != last-first+1:
-                raise RuntimeError(f"Could not verify missing values in column {col_idx+1}; inspect {target} for partial writes.")
-            for row_idx in rows:
-                entry = block[row_idx-first]
-                if not isinstance(entry, (tuple, list)) or len(entry)!=1 or not is_origin_missing(entry[0]):
-                    raise RuntimeError(f"Missing value readback mismatch at column {col_idx+1}, row {row_idx+1}; inspect {target}.")
+        actual, = read_worksheet_block(o, target, 0, len(float_data) - 1, i, i)
+        for row, (expected, observed) in enumerate(zip(float_data, actual), 1):
+            if is_origin_missing(expected):
+                matches = observed is None
+            else:
+                matches = isinstance(observed, (int, float)) and math.isclose(expected, observed, rel_tol=1e-13)
+            if not matches:
+                raise RuntimeError(
+                    f"Worksheet {target} readback mismatch at column {i + 1}, row {row}. "
+                    "Check for partial writes."
+                )
 
     if column_names:
         activate_window(safe_book_name, "book_name")
@@ -209,7 +218,7 @@ def set_worksheet_data(
                 raise ValueError(f"Could not set column {i + 1} name in {target}; data and earlier names may already have changed.")
 
     n_rows = max(len(c) for c in cols)
-    return f"Set {len(cols)} columns x {n_rows} rows in {target}"
+    return f"Set {len(cols)} columns x {n_rows} rows in {target} (readback verified)"
 
 @mcp.tool()
 def get_worksheet_data(book_name: str, sheet_name: str) -> str:
@@ -226,6 +235,10 @@ def get_worksheet_data(book_name: str, sheet_name: str) -> str:
     Raises:
         ValueError: if the worksheet is not found.
     """
+    return json.dumps({"columns": _read_worksheet_columns(book_name, sheet_name)})
+
+
+def _read_worksheet_columns(book_name, sheet_name):
     o = get_origin()
     safe_book_name = labtalk_name(book_name, "book_name")
     safe_sheet_name = labtalk_name(sheet_name, "sheet_name")
@@ -244,7 +257,7 @@ def get_worksheet_data(book_name: str, sheet_name: str) -> str:
         max_rows = max((len(column) for column in columns), default=0)
         for column in columns:
             column.extend([None] * (max_rows - len(column)))
-        return json.dumps({'columns': columns})
+        return columns
     data = o.GetWorksheet(target)
     # On failure GetWorksheet returns None or an HRESULT int, never a sequence
     if not isinstance(data, (list, tuple)):
@@ -253,7 +266,7 @@ def get_worksheet_data(book_name: str, sheet_name: str) -> str:
         raise ValueError(msg)
 
     if len(data) == 0:
-        return json.dumps({"columns": []})
+        return []
 
     def _cell(v):
         # Origin's missing-value sentinel (~1.2e308), same convention as
@@ -267,7 +280,7 @@ def get_worksheet_data(book_name: str, sheet_name: str) -> str:
     for c in range(num_cols):
         columns.append([_cell(row[c]) for row in data])
 
-    return json.dumps({"columns": columns})
+    return columns
 
 def _import_csv_to_worksheet_impl(
     file_path: str,
@@ -712,7 +725,7 @@ def export_worksheet(
     file_path: str,
     delimiter: str = ","
 ) -> str:
-    """Export a worksheet to a CSV/text file (with column headers).
+    """Export a worksheet to a new CSV/text file (with column headers).
 
     UTF-8 with a BOM, so Excel opens non-ASCII headers correctly on double-click.
 
@@ -727,53 +740,43 @@ def export_worksheet(
     """
     safe_book = labtalk_name(book_name, "book_name")
     safe_sheet = labtalk_name(sheet_name, "sheet_name")
-    target = require_worksheet(safe_book, safe_sheet)
     sep = _EXPORT_DELIMITERS.get(delimiter)
     if sep is None:
-        msg = "delimiter must be one of: ',', 'tab', ';', '|', ' '."
-        raise ValueError(msg)
+        raise ValueError("delimiter must be one of: ',', 'tab', ';', '|', ' '.")
     path = windows_path(file_path, "file_path")
-    if os.path.exists(path):
-        raise ValueError(f'Export destination already exists: {path}; no file was overwritten.')
-    o = get_origin()
-    from ..originpro_backend import is_available as _originpro_available
-    if _originpro_available():
-        columns = json.loads(get_worksheet_data(safe_book, safe_sheet))['columns']
-        data = list(zip(*columns)) if columns else []
-    else:
-        data = o.GetWorksheet(target)
-    if not isinstance(data, (list, tuple)):
-        msg = f"Could not read {target}."
-        raise ValueError(msg)
-    # Header from column long names (fall back to col index).
-    activate_window(safe_book, "book_name")
-    execute_labtalk(f'page.active$ = {labtalk_string(safe_sheet, "sheet_name")};')
-    ncols = int(o.LTVar("wks.ncols"))
-    header = []
-    for i in range(1, ncols + 1):
-        lname = get_lt_str(f"wks.col{i}.lname$")
-        header.append(lname or f"Col{i}")
-    out_dir = os.path.dirname(path)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
+    target = require_worksheet(safe_book, safe_sheet)
+    from ..originpro_backend import get_api, is_available as _originpro_available
 
-    def _cell(v):
-        if is_origin_missing(v):
-            return ""  # Origin missing-value sentinel
-        return v
-
-    rows_written = 0
-    with open(path, "w", newline="", encoding="utf-8-sig") as fh:
-        writer = csv.writer(fh, delimiter=sep)
-        if header:
-            writer.writerow(header)
-        for row in data:
-            writer.writerow([_cell(v) for v in row])
-            rows_written += 1
-    if not os.path.exists(path):
-        msg = f"Export failed: {path} was not created."
-        raise ValueError(msg)
-    return f"Exported {target} ({rows_written} rows x {ncols} cols) to {path}"
+    with new_output_file(path) as staged:
+        if _originpro_available():
+            sheet = get_api().find_sheet("w", target)
+            if sheet is None:
+                raise ValueError(f"Could not read {target}.")
+            labels = sheet.get_labels("L")
+            columns = _read_worksheet_columns(safe_book, safe_sheet)
+            data = zip(*columns)
+        else:
+            o = get_origin()
+            data = o.GetWorksheet(target)
+            if not isinstance(data, (list, tuple)):
+                raise ValueError(f"Could not read {target}.")
+            activate_window(safe_book, "book_name")
+            if not execute_labtalk(f'page.active$ = {labtalk_string(safe_sheet, "sheet_name")};'):
+                raise ValueError(f"Could not activate {target}.")
+            if get_lt_str("wks.name$") != safe_sheet:
+                raise ValueError(f"Could not verify active worksheet {target}.")
+            labels = [get_lt_str(f"wks.col{i}.lname$")
+                      for i in range(1, int(o.LTVar("wks.ncols")) + 1)]
+        header = [label or f"Col{i}" for i, label in enumerate(labels, 1)]
+        rows_written = 0
+        with open(staged, "x", newline="", encoding="utf-8-sig") as stream:
+            writer = csv.writer(stream, delimiter=sep)
+            if header:
+                writer.writerow(header)
+            for row in data:
+                writer.writerow(["" if is_origin_missing(value) else value for value in row])
+                rows_written += 1
+    return f"Exported {target} ({rows_written} rows x {len(header)} cols) to {path}"
 
 
 def _import_excel_impl(file_path: str, book_name: str = "") -> str:
@@ -905,9 +908,7 @@ def _book_name_from_stem(stem: str) -> str:
 def _import_batch_impl(
     file_path: str, format: str, delimiter: str, sparklines: bool
 ) -> str:
-    """Import every data file in a directory / matching a glob, each into its
-    own book named from the file stem. Per-file partial failures are reported,
-    not fatal. Caps at _BATCH_CAP files."""
+    """Import files in sorted order up to the first failure or the batch limit."""
     win = windows_path(file_path, "file_path")
     if os.path.isdir(win):
         matches = glob.glob(os.path.join(win, "*"))
@@ -925,10 +926,9 @@ def _import_batch_impl(
         )
         raise ValueError(msg)
     matched = len(files)
-    capped = matched > _BATCH_CAP
-    files = files[:_BATCH_CAP]
+    eligible_files = files[:_BATCH_CAP]
     results = []
-    for f in files:
+    for f in eligible_files:
         stem = os.path.splitext(os.path.basename(f))[0]
         try:
             single = import_data(
@@ -947,11 +947,18 @@ def _import_batch_impl(
         "matched": matched,
         "imported": sum(1 for r in results if r["ok"]),
         "results": results,
+        "unattempted": [
+            {"file": path, "reason": "prior_failure"}
+            for path in eligible_files[len(results):]
+        ] + [
+            {"file": path, "reason": "batch_limit"}
+            for path in files[_BATCH_CAP:]
+        ],
     }
-    if capped:
+    if matched > _BATCH_CAP:
         payload["note"] = (
-            f"{matched} files matched; imported the first {_BATCH_CAP} "
-            "(cap to guard time/context). Narrow the pattern for the rest."
+            f"{matched} files matched; only the first {_BATCH_CAP} were eligible. "
+            "Narrow the pattern to process the files beyond the batch limit."
         )
     return json.dumps(payload)
 
@@ -967,7 +974,7 @@ def import_data(
     """Import a data file, directory or glob into Origin workbooks.
 
     Args:
-        file_path: file, DIRECTORY or glob (e.g. C:\data\*.csv); matches are
+        file_path: file, DIRECTORY or glob (e.g. C:/data/*.csv); matches are
             batch-imported, each into its own book by stem.
         format: "auto" (default, by extension), "csv" (text/CSV) or "excel"
             (.xls/.xlsx); .xlsm counts as Excel.
@@ -976,9 +983,10 @@ def import_data(
         sparklines: CSV/text only; default False suppresses Origin's
             auto-generated sparkline graph windows, per file in batch.
     Returns for one file {name,requested_name,renamed,file} (CSV adds
-    sparklines_*); for a batch {batch,matched,imported,results:[...]},
-    per-file errors not fatal, first 20 matches only. Use the returned
-    "name" as the book name."""
+    sparklines_*). For a batch, results lists the attempted files, including
+    any failure. Unattempted files are listed in unattempted, with reason
+    "prior_failure" when an earlier file failed or "batch_limit" beyond the
+    first 20 matches. Use the returned "name" as the book name."""
     if _is_batch_target(file_path):
         return _import_batch_impl(file_path, format, delimiter, sparklines)
     safe_format = labtalk_choice(format.lower(), _IMPORT_FORMATS, "format")

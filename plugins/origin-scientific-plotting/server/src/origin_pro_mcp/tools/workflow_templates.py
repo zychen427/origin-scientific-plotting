@@ -4,6 +4,7 @@ import os
 from ..app import mcp
 from ..labtalk_safe import windows_path
 from .batch_workflows import batch_create_graphs
+from .graph_tasks import validate_graph_style, validate_graph_tasks
 
 
 def _validate(plan):
@@ -11,13 +12,10 @@ def _validate(plan):
         raise ValueError('Invalid workflow template schema.')
     if not isinstance(plan['description'],str) or len(plan['description'])>500:
         raise ValueError('description must be text of at most 500 characters.')
-    tasks=plan['tasks'];style=plan['style']
-    required={'graph_name','data_book','data_sheet','x_col','y_col'}
-    allowed=required|{'plot_type','y_error_col','z_col','title','template'}
-    if not isinstance(tasks,list) or not tasks or len(tasks)>100 or any(not isinstance(t,dict) or not required<=set(t) or set(t)-allowed for t in tasks):
+    if not isinstance(plan['tasks'], list):
         raise ValueError('Invalid graph tasks.')
-    if style is not None and (not isinstance(style,dict) or set(style)-{'x_label','y_label','x_min','x_max','y_min','y_max','legend_position'}):
-        raise ValueError('Invalid common style.')
+    validate_graph_tasks(plan['tasks'], message='Invalid graph tasks.')
+    validate_graph_style(plan['style'], message='Invalid common style.')
     json.dumps(plan,allow_nan=False)
     return plan
 

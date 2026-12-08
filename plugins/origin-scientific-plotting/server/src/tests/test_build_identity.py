@@ -183,7 +183,7 @@ class DaemonIdentityTests(unittest.TestCase):
 
 
 class ToolSurfaceTests(unittest.TestCase):
-    """Guard the model-facing surface: 68 tools, descriptions within budget."""
+    """Guard the model-facing surface: 74 tools, descriptions within budget."""
 
     MAX_TOOL_BYTES = 78_000
     MAX_DESCRIPTION_BYTES = 1_200
@@ -196,7 +196,8 @@ class ToolSurfaceTests(unittest.TestCase):
         cls.tools = dict(mcp._tool_manager._tools)
 
     def test_tool_count_and_unique_names(self):
-        self.assertEqual(len(self.tools), 68)
+        self.assertEqual(len(self.tools), 74)
+        self.assertIn("process_mass_spectra_background", self.tools)
 
     def test_descriptions_non_empty_and_bounded(self):
         for name, tool in self.tools.items():

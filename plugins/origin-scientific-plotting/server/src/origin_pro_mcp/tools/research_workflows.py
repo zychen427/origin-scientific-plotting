@@ -7,6 +7,7 @@ import time
 
 from ..app import mcp
 from ..missing import is_origin_missing
+from ..worksheet_block import read_worksheet_block
 from ..labtalk_safe import labtalk_name, windows_path
 from ..origin_connection import get_origin, graph_names, execute_labtalk, activate_window, get_lt_var, get_lt_str, get_session_identity
 from .fitting import curve_fit
@@ -590,8 +591,8 @@ def worksheet_slice(book_name: str, sheet_name: str, columns: list[int], start_r
     """Return selected 1-based worksheet rows and columns.
 
     Origin COM GetWorksheet reads only the requested row and column ranges.
-    Adjacent requested columns are transferred together; output retains the
-    supplied column order.
+    Adjacent columns are normally transferred together. Output retains the
+    supplied column order and includes blank rows within the sheet's dimensions.
     """
     if not columns or len(columns) > 100 or len(set(columns)) != len(columns):
         raise ValueError('Provide 1-100 unique column indices.')
@@ -612,19 +613,11 @@ def worksheet_slice(book_name: str, sheet_name: str, columns: list[int], start_r
     for col in sorted(columns):
         if groups and col==groups[-1][-1]+1: groups[-1].append(col)
         else: groups.append([col])
-    by_column={}
+    by_column = {}
     for group in groups:
-        block=origin.GetWorksheet(target,start_row-1,group[0]-1,end_row-1,group[-1]-1)
-        if not isinstance(block,(list,tuple)) or len(block)!=end_row-start_row+1:
-            raise RuntimeError(f'Origin returned an unexpected block for columns {group}.')
-        output=[[] for _ in group]
-        for row in block:
-            if not isinstance(row,(list,tuple)) or len(row)!=len(group):
-                raise RuntimeError(f'Origin returned an unexpected row shape for columns {group}.')
-            for i,value in enumerate(row):
-                if is_origin_missing(value): value=None
-                output[i].append(value)
-        by_column.update(zip(group,output))
+        output = read_worksheet_block(
+            origin, target, start_row - 1, end_row - 1, group[0] - 1, group[-1] - 1, allow_blank_tail=True)
+        by_column.update(zip(group, output))
     values=[by_column[c] for c in columns]
     return json.dumps({'book':book_name,'sheet':sheet_name,'columns':columns,
                        'start_row':start_row,'end_row':end_row,

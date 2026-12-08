@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import importlib
+import math
 import os
 import threading
+
+from .missing import is_origin_missing
 
 _LOCK = threading.RLock()
 _API = None
@@ -145,8 +148,19 @@ def write_columns(book_name: str, sheet_name: str, columns: list[list[float]],
         if len(actual) != len(values):
             raise RuntimeError(f"Column {index + 1} readback row count mismatch; inspect the worksheet.")
         for row, (expected, observed) in enumerate(zip(values, actual), start=1):
-            if abs(float(expected) - float(observed)) > max(1e-12, abs(float(expected)) * 1e-12):
-                raise RuntimeError(f"Column {index + 1}, row {row} readback mismatch; inspect the worksheet.")
+            try:
+                actual_value = float(observed)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise RuntimeError(
+                    f"[{book_name}]{sheet_name}, column {index + 1}, row {row}:"
+                    f" numeric readback expected, got {observed!r}."
+                ) from exc
+            if (is_origin_missing(actual_value) or not math.isfinite(actual_value)
+                    or abs(expected - actual_value) > max(1e-12, abs(expected) * 1e-12)):
+                raise RuntimeError(
+                    f"[{book_name}]{sheet_name}, column {index + 1}, row {row}:"
+                    f" readback mismatch, expected {expected!r}, got {observed!r}."
+                )
 
 
 _PLOT_TYPES = {"scatter": "s", "line": "l", "line+symbol": "y", "column": "c"}

@@ -2,6 +2,7 @@ import json
 import math
 from ..app import mcp
 from ..missing import is_origin_missing
+from ..worksheet_block import read_worksheet_column
 from ..origin_connection import (
     activate_window,
     execute_labtalk,
@@ -58,22 +59,16 @@ _LINE_NLFIT = ("Line", ("A", "B"))
 _LINE_PARAM_MAP = {"A": "intercept", "B": "slope"}
 
 
-# Origin's tiny "missing/unset" numeric sentinel (-1.23456789e-300): a
-# non-converged replica fit freezes params at their init values and reads its
-# std errors back as this value. Same magnitude heuristic used in labtalk.py /
-# matrix.py — deep in the denormal regime, far below any real fit quantity.
-_MISSING_SENTINEL_ABS_MAX = 1e-290
-
-
-def _is_missing(value) -> bool:
-    return isinstance(value, (int, float)) and 0 < abs(value) < _MISSING_SENTINEL_ABS_MAX
+def _finite_result(value):
+    return isinstance(value, (int, float)) and math.isfinite(value) and not is_origin_missing(value)
 
 
 def _read_tree_value(node: str):
-    """Read one node of the NLFit result tree, or None if unreadable."""
+    """Read a finite result-tree value or return None when Origin gives no value."""
     if not execute_labtalk(f"__mcpread = {_TREE}.{node};"):
         return None
-    return get_lt_var("__mcpread")
+    value = get_lt_var("__mcpread")
+    return value if _finite_result(value) else None
 
 
 def _read_param_entry(node: str) -> dict:
@@ -83,10 +78,10 @@ def _read_param_entry(node: str) -> dict:
     unreadable precedent)."""
     entry = {}
     value = _read_tree_value(node)
-    if value is not None and not _is_missing(value):
+    if value is not None:
         entry["value"] = value
     std_error = _read_tree_value(f"e_{node}")
-    if std_error is not None and not _is_missing(std_error):
+    if std_error is not None:
         entry["std_error"] = std_error
     return entry
 
@@ -192,17 +187,13 @@ def _rows_in_x_range(book: str, sheet: str, x_col: int, x_min, x_max):
     ``!(x,y)[i1:i2]`` — probe-verified to restrict the fit to those rows.
     Raises if no rows qualify. Assumes X is monotonic (spectra are); a
     contiguous [min..max] block is taken."""
-    data = get_origin().GetWorksheet(f"[{book}]{sheet}")
-    if not isinstance(data, (list, tuple)):
-        msg = f"Could not read X column {x_col} of [{book}]{sheet} for the fit range."
-        raise ValueError(msg)
-    rows = []
-    for r, row in enumerate(data, start=1):
-        if x_col - 1 < len(row):
-            v = row[x_col - 1]
-            if isinstance(v, (int, float)) and math.isfinite(v) and not is_origin_missing(v):
-                if (x_min is None or v >= x_min) and (x_max is None or v <= x_max):
-                    rows.append(r)
+    values = read_worksheet_column(get_origin(), f"[{book}]{sheet}", x_col)
+
+    def in_window(value):
+        return (x_min is None or value >= x_min) and (x_max is None or value <= x_max)
+
+    rows = [index for index, value in enumerate(values, 1)
+            if _finite_result(value) and in_window(value)]
     if not rows:
         lo = "-inf" if x_min is None else x_min
         hi = "+inf" if x_max is None else x_max
@@ -211,7 +202,12 @@ def _rows_in_x_range(book: str, sheet: str, x_col: int, x_min, x_max):
             "the fit range excludes all points."
         )
         raise ValueError(msg)
-    return min(rows), max(rows)
+    first, last = rows[0], rows[-1]
+    if first == last:
+        raise ValueError(f"The fit range in [{book}]{sheet} contains only one X value.")
+    if any(_finite_result(value) and not in_window(value) for value in values[first - 1:last]):
+        raise ValueError(f"The X interval selects disjoint rows of [{book}]{sheet}; a fit range needs one row block.")
+    return first, last
 
 
 @mcp.tool()
@@ -318,18 +314,19 @@ def curve_fit(
     result = {"function": safe_function, "statistics": {}}
 
     if safe_function == "line" and not safe_target_graph and not row_subrange:
-        # Use fitlr for linear regression (fast, no GUI)
-        if not execute_labtalk(f"fitlr {sheet_ref}!col({safe_y_col});"):
-            msg = (
-                f"Linear fit failed on {sheet_ref}!col({safe_y_col}). "
-                "Check that the X and Y columns contain numeric data."
-            )
-            raise ValueError(msg)
+        # An explicit XY range also works when the chosen X is to the right of Y.
+        data_ref = f"{sheet_ref}!({safe_x_col},{safe_y_col})"
+        if not execute_labtalk(f"fitlr iy:={data_ref};"):
+            raise ValueError(f"Linear fit failed on {data_ref}. Check the source columns.")
         r = get_lt_var("fitlr.r")
+        intercept = get_lt_var("fitlr.a")
+        slope = get_lt_var("fitlr.b")
+        if not all(_finite_result(value) for value in (r, intercept, slope)):
+            raise RuntimeError(f"Origin returned incomplete linear fit results for {sheet_ref}.")
         result["statistics"]["r_squared"] = r * r
         result["parameters"] = {
-            "intercept": {"value": get_lt_var("fitlr.a")},
-            "slope": {"value": get_lt_var("fitlr.b")},
+            "intercept": {"value": intercept},
+            "slope": {"value": slope},
         }
         return json.dumps(result, indent=2)
 
@@ -373,6 +370,10 @@ def curve_fit(
         value = _read_tree_value(node)
         if value is not None:
             result["statistics"][key] = value
+
+    if "r_squared" not in result["statistics"]:
+        execute_labtalk("nlend;")
+        raise RuntimeError(f"Origin returned no finite fit statistic for {data_ref}. Check the data and the fit window.")
 
     # A non-converged replica fit leaves nlfit reporting success but freezes the
     # params at their init with cod (R^2) == 0 (probe-verified). Guard it so the

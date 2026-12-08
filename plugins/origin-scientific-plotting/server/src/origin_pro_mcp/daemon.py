@@ -2382,7 +2382,7 @@ class Daemon:
         timeout = self._dispatch_timeout
         # Per-call override: run_labtalk(timeout=N) bounds this one dispatch and
         # arms even when the global dispatch timeout is off (opt-in per call).
-        if name == "run_labtalk":
+        if name in {"run_labtalk","run_spectrum_batch"}:
             override = kwargs.get("timeout")
             if (isinstance(override, (int, float)) and not isinstance(override, bool)
                     and override > 0):

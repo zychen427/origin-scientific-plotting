@@ -3,12 +3,14 @@ import shutil
 import uuid
 
 from ..app import mcp
+from ..output_file import new_output_file, require_new_outputs
 from ..origin_connection import (
     activate_window,
     check_project_collision,
     execute_labtalk,
     forget_created_graphs,
     get_origin,
+    get_remembered_project_path,
     graph_names,
     remember_project_path,
     require_graph,
@@ -30,6 +32,22 @@ def _project_page_count(o) -> int:
         return (o.WorksheetPages.Count + o.GraphPages.Count + o.MatrixPages.Count)
     except Exception:
         return -1
+
+
+def _verify_project_location(origin, path):
+    """Compare the expected file with Origin's native project registers."""
+    folder = origin.LTStr("%X")
+    name = origin.LTStr("%G")
+    directory, filename = os.path.split(os.path.abspath(path))
+    normalize = os.path.normcase
+    valid_names = {normalize(filename), normalize(os.path.splitext(filename)[0])}
+    if (not folder or not name
+            or normalize(os.path.realpath(folder)) != normalize(os.path.realpath(directory))
+            or normalize(name) not in valid_names):
+        raise RuntimeError(
+            f"Origin's project location could not be verified for {path}. "
+            f"Origin reported directory {folder!r} and name {name!r}."
+        )
 
 
 def _backup_existing(path: str):
@@ -103,6 +121,7 @@ def save_project(file_path: str = "") -> str:
             raise ValueError(msg)
         if not os.path.isfile(path) or os.path.getsize(path) == 0:
             raise ValueError(f"Origin reported a save but no nonempty file was found at {path}; inspect the project before retrying.")
+        _verify_project_location(o, path)
         remember_project_path(path)
         return f"Project saved to: {path}" + (f" (backup: {bak})" if bak else "")
     # No path -> save to the project's current location.
@@ -113,12 +132,15 @@ def save_project(file_path: str = "") -> str:
             "file_path if you really mean to save an empty project elsewhere."
         )
         raise ValueError(msg)
+    remembered = get_remembered_project_path()
+    if remembered:
+        _verify_project_location(o, remembered)
     from ..originpro_backend import is_available as _originpro_available
     if _originpro_available():
         from ..originpro_backend import save_project as _originpro_save_project
-        saved = _originpro_save_project("")
+        saved = _originpro_save_project(remembered or "")
     else:
-        saved = o.Save("")
+        saved = o.Save(remembered or "")
     if not saved:
         msg = (
             "Origin could not save: the project has no file location yet. "
@@ -148,25 +170,16 @@ def load_project(file_path: str, replace_current: bool = False) -> str:
         raise ValueError("Loading replaces the current project and may discard unsaved work; save it and pass replace_current=True to continue.")
     o = get_origin()
     forget_created_graphs()
+    # A failed load can still replace or clear the live project.
+    remember_project_path(None)
     if not o.Load(path):
         msg = f"Origin could not open the project file: {path}"
         raise ValueError(msg)
-    # Verify the load actually took: Origin sometimes returns success while the
-    # attached instance stays empty (the "success but list_worksheets empty"
-    # case). Surface it as a failure so the caller can retry, and don't
-    # remember an empty session as the recovery target.
-    try:
-        pages = (o.WorksheetPages.Count + o.GraphPages.Count
-                 + o.MatrixPages.Count)
-    except Exception:
-        pages = -1  # can't introspect (odd COM build) -> don't false-fail
-    if pages == 0:
-        msg = (
-            f"Origin reported success but the loaded project is empty "
-            f"(no worksheets/graphs/matrices). This is the flaky empty-load; "
-            f"retry load_project('{file_path}')."
-        )
-        raise ValueError(msg)
+    _verify_project_location(o, path)
+    # A genuine empty OPJU can be reopened. A blank live project for a large
+    # file is still treated as an uncertain load to protect that file.
+    if _project_page_count(o) == 0 and os.path.getsize(path) > _MIN_REAL_PROJECT_BYTES:
+        raise RuntimeError(f"Origin opened {path} without any readable pages. Inspect the project before saving.")
     remember_project_path(path)
     message = f"Loaded project: {path}"
     # Warn (never block) if another live Origin still holds this same project —
@@ -194,16 +207,17 @@ def export_all_graphs(
 
     safe_format = labtalk_choice(format.lower(), EXPORT_FORMATS, "format")
     out_dir = windows_path(output_dir, "output_dir")
-    os.makedirs(out_dir, exist_ok=True)
-
+    if isinstance(width, bool) or not isinstance(width, int) or width < 0:
+        raise ValueError("width must be zero (default) or a positive integer.")
     names = graph_names()
     if not names:
         return "No graphs found in the current project."
+    targets = [(name, os.path.join(out_dir, f"{name}.{safe_format}")) for name in names]
+    require_new_outputs(path for _, path in targets)
 
     exported = []
     failed = []
-    for name in names:
-        path = os.path.join(out_dir, f"{name}.{safe_format}")
+    for name, path in targets:
         try:
             if width > 0:
                 exported.append(_export_via_expgraph(
@@ -230,7 +244,7 @@ def save_graph_template(
     file_path: str,
     old_format: bool = False
 ) -> str:
-    """Save a graph as a reusable Origin template (.otpu/.otp).
+    """Save a new reusable Origin template (.otpu/.otp) without overwriting.
 
     Args:
         graph_name: Graph to save as a template
@@ -249,14 +263,8 @@ def save_graph_template(
     ext = ".otp" if old_format else ".otpu"
     root = os.path.splitext(path)[0]
     path = root + ext
-    out_dir = os.path.dirname(path)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
     flag = "-tj" if old_format else "-t"
-    if not execute_labtalk(f'save {flag} {safe_graph} "{path}";'):
-        msg = f"Origin could not save the template for {safe_graph}."
-        raise ValueError(msg)
-    if not os.path.exists(path):
-        msg = f"Template save reported success but {path} was not created."
-        raise ValueError(msg)
+    with new_output_file(path) as staged:
+        if not execute_labtalk(f'save {flag} {safe_graph} "{staged}";'):
+            raise ValueError(f"Origin could not save the template for {safe_graph}.")
     return f"Saved template: {path} ({os.path.getsize(path)} bytes)"

@@ -101,7 +101,10 @@ class ReliabilityTests(unittest.TestCase):
     def test_empty_export_is_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/"out.png"
-            def fake_execute(cmd): path.touch(); return True
+            def fake_execute(cmd):
+                folder = cmd.split('path:="', 1)[1].split('"', 1)[0]
+                (Path(folder) / path.name).touch()
+                return True
             with patch("origin_pro_mcp.originpro_backend.is_available", return_value=False), patch.object(graph,"require_graph"), patch.object(graph,"activate_window"), patch.object(graph,"execute_labtalk",side_effect=fake_execute):
                 with self.assertRaisesRegex(ValueError,"empty file"):
                     graph._export_via_expgraph("Graph1",str(path),width=1200)

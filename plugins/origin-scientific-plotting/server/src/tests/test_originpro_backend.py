@@ -17,6 +17,26 @@ class _Book:
 
 
 class OriginProBackendTests(unittest.TestCase):
+    def test_write_columns_rejects_missing_and_nonfinite_readback(self):
+        from origin_pro_mcp.missing import ORIGIN_MISSING
+
+        api = unittest.mock.Mock()
+        sheet = api.find_sheet.return_value
+        invalid = [float("nan"), None, ORIGIN_MISSING, float("inf"), -float("inf"), "text"]
+        with patch.object(backend, "get_api", return_value=api):
+            for observed in invalid:
+                with self.subTest(observed=observed):
+                    sheet.to_list.return_value = [observed]
+                    with self.assertRaisesRegex(RuntimeError, r"\[B\]S, column 1, row 1"):
+                        backend.write_columns("B", "S", [[1.0]], [])
+            sheet.to_list.return_value = [ORIGIN_MISSING]
+            with self.assertRaisesRegex(RuntimeError, "readback mismatch"):
+                backend.write_columns("B", "S", [[0.0]], [])
+            sheet.to_list.return_value = [0.0, 10.0 + 2e-12]
+            backend.write_columns("B", "S", [[0.0, 10.0]], [])
+            with self.assertRaisesRegex(RuntimeError, "row count mismatch"):
+                backend.write_columns("B", "S", [[0.0]], [])
+
     def test_graph_with_error_column_expects_two_plot_objects(self):
         layer = unittest.mock.Mock()
         layer.plot_list.side_effect = [[], [object(), object()]]

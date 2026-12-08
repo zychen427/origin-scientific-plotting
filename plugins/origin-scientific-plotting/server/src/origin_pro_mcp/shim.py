@@ -74,8 +74,23 @@ READ_ONLY_TOOLS = frozenset({
     "worksheet_slice",
     "prepare_spectrum_peaks",
     "read_workflow_template",
+    "inspect_plot_bindings",
+    "inspect_text_annotation",
     "list_skills",
     "get_skill",
+})
+
+# Tools that are pure file/array computation: they read an Excel/JSON file or
+# process an already-supplied array and never touch Origin. They are registered
+# LOCALLY on the shim (same function object, so name/signature/schema are the
+# daemon's) instead of being forwarded, which avoids spawning a session just to
+# preview a file. This is intentionally separate from READ_ONLY_TOOLS, which
+# gates an unverified daemon version and still routes Origin-reading tools.
+LOCAL_EXECUTION_TOOLS = frozenset({
+    "plan_spectrum_batch",
+    "preview_excel_range",
+    "read_workflow_template",
+    "prepare_spectrum_peaks",
 })
 
 
@@ -581,7 +596,7 @@ class ShimClient:
         # read timeout to match it (plus transport margin) so a long-but-valid
         # script is not reported as "connection lost" before its reply arrives.
         call_timeout = self._call_timeout
-        override = (kwargs or {}).get("timeout") if name == "run_labtalk" else None
+        override = (kwargs or {}).get("timeout") if name in {"run_labtalk","run_spectrum_batch"} else None
         if (isinstance(override, (int, float)) and not isinstance(override, bool)
                 and override > 0):
             call_timeout = max(self._call_timeout, float(override) + 30.0)
@@ -679,8 +694,9 @@ def build_shim_server(client: ShimClient, *, name: str = "origin-pro") -> FastMC
     """Build a fresh shim ``FastMCP`` whose tools forward through ``client``.
 
     The Origin tools become daemon-forwarders, but the skill tools
-    (``list_skills`` / ``get_skill``) read bundled markdown only — no COM — so
-    they are registered LOCALLY on the shim and never routed to the daemon.
+    (``list_skills`` / ``get_skill``) read bundled markdown only, and the tools
+    in :data:`LOCAL_EXECUTION_TOOLS` read files or supplied arrays only — no COM
+    — so they are registered LOCALLY on the shim and never routed to the daemon.
     """
     from .skills import SERVER_INSTRUCTIONS, SKILL_TOOL_NAMES, register_skills
 
@@ -692,6 +708,9 @@ def build_shim_server(client: ShimClient, *, name: str = "origin-pro") -> FastMC
     except Exception:  # pragma: no cover
         pass
     for tool_name, real_fn in _real_registry().items():
+        if tool_name in LOCAL_EXECUTION_TOOLS:
+            shim.add_tool(real_fn, name=tool_name)
+            continue
         if tool_name in SKILL_TOOL_NAMES:
             continue  # served locally below — never forward to the daemon
         shim.add_tool(_make_forwarder(tool_name, real_fn, client),

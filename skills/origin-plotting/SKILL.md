@@ -12,7 +12,12 @@ description: 在Windows本机通过隔离的Origin会话导入数据、创建和
 - 调用 `list_skills`，绘图前读取 `plot-preflight`；论文图读取 `publication-figure`；按数据类型读取 `excel-to-origin`、`grouped-column`、`mass-spectrum` 或 `plot-recipes`。原始 LabTalk 前读取 `labtalk-gotchas`。
 - 首次工作调用创建隔离实例；调用 `diagnose_origin_runtime` 核对 worker PID、Origin PID、映像、创建身份和 `window_identity_verified`。`list_open_origin_windows` 为只读检查；本版本不连接用户已经打开的窗口，`connect_existing_origin` 会明确拒绝。用户指定已有项目时，按授权加载副本，不声称操作了现有窗口。
 - 用 `list_worksheets` 和实际工具返回值确认名称；新建或打开项目后重新查询工作表、图层和曲线，不能使用此前项目的引用。新建或加载项目需先保存所需内容，并明确传 `replace_current=True`。
+- 矩阵输入按行排列，保存或绘图前用 `get_matrix_data` 核对行列、来源和空值。导出 CSV、图形或图模板时使用新路径；工具保护已存在的文件。
 - 缺少来源、列映射、单位、重复数或误差定义时先核对；不能推测原始数据、统计量或显著性。保留缺失值和来源，不自动插值或填零。
+
+- 需要对实测质谱扣背景并归一化时，读取 `mass-spectrum-background`，调用 `process_mass_spectra_background`。输出「背景扣除」和「归一化」两个工作表。
+
+- 重复执行的质谱项目可读取 `spectrum-batch`，用 `plan_spectrum_batch` 预检及 `run_spectrum_batch` 生成原生可编辑项目。用 `inspect_plot_bindings` 读取图的实际 X、Y 和误差列。用 `annotate` 插入带默认中西文字体的文本框，已有命名文本框用 `style_text_annotation` 更新。
 
 ## 创建、核验与释放
 

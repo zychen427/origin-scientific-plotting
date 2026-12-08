@@ -4,9 +4,9 @@ build-backend = "hatchling.build"
 
 [project]
 name = "origin-pro-mcp"
-version = "0.5.1"
+version = "0.5.14"
 description = "MCP server for controlling OriginLab Origin Pro via COM automation"
-readme = "README.md"
+readme = "UPSTREAM_README.md"
 license = "MIT"
 requires-python = ">=3.10"
 authors = [
@@ -23,6 +23,7 @@ dependencies = [
     "mcp>=1.0.0,<2",
     "pywin32>=306; platform_system == 'Windows'",
     "Pillow>=10.0.0",
+    "openpyxl>=3.1,<4",
     "originpro>=1.1.15,<2; platform_system == 'Windows'",
 ]
 
@@ -39,7 +40,7 @@ Issues = "https://github.com/youngminsw/Origin-Pro-MCP/issues"
 packages = ["src/origin_pro_mcp"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/origin_pro_mcp", "README.md", "pyproject.toml"]
+include = ["src/origin_pro_mcp", "UPSTREAM_README.md", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

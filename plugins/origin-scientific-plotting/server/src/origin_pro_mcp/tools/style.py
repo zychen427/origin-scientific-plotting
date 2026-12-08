@@ -10,7 +10,6 @@ from ..labtalk_safe import (
     validate_text_escapes, mixed_chinese_font, default_axis_title,
 )
 from .style_helpers import (
-    _collect_xy,
     find_plot_column,
     get_plot_info,
     graph_layer_execute,
@@ -78,66 +77,6 @@ def _plot_has_symbols(plot_name: str) -> bool:
     if not execute_labtalk(f"__mcpk = 0; get {plot_name} -k __mcpk;"):
         return False
     return get_lt_var("__mcpk") >= 1
-
-
-def _nice_increment(low: float, high: float):
-    """A round tick increment giving ~4 major intervals (4-6 ticks), or None.
-
-    Caps the count at 5 intervals (so at most 6 major ticks) to keep the axis
-    uncrowded, and scores toward 4 intervals.
-    """
-    import math
-    span = abs(high - low)
-    if span <= 0:
-        return None
-    exponent = math.floor(math.log10(span / 4))
-    best = None
-    for mantissa in (1, 2, 2.5, 5, 10):
-        inc = mantissa * 10 ** exponent
-        intervals = span / inc
-        if 3 <= intervals <= 5:
-            score = abs(intervals - 4)
-            if best is None or score < best[0]:
-                best = (score, inc)
-    return best[1] if best else None
-
-
-def _tight_axis_cmds(
-    graph_name: str,
-    x_min: float | None,
-    x_max: float | None,
-    y_min: float | None,
-    y_max: float | None,
-) -> list[str]:
-    """LabTalk commands that tighten each axis to the data (best-effort).
-
-    For each axis the effective [lo, hi] is the explicit min/max when given,
-    else the data extent read via ``_collect_xy``. ``from``/``to`` are set
-    TIGHT (no padding, so the curve touches the axes; if the data starts at 0
-    the axis starts at 0) plus a capped tick increment. Never raises: when the
-    data can't be read (or an axis has no usable points) that axis is left on
-    Origin's auto range.
-    """
-    try:
-        xs, ys = _collect_xy(graph_name)
-    except Exception:
-        xs, ys = [], []
-    x_vals = [x for x in xs if x is not None]
-
-    cmds: list[str] = []
-    for prefix, lo_opt, hi_opt, values in (
-        ("x", x_min, x_max, x_vals),
-        ("y", y_min, y_max, ys),
-    ):
-        lo = lo_opt if lo_opt is not None else (min(values) if values else None)
-        hi = hi_opt if hi_opt is not None else (max(values) if values else None)
-        if lo is None or hi is None:
-            continue
-        cmds.append(f"layer.{prefix}.from = {lo}; layer.{prefix}.to = {hi};")
-        inc = _nice_increment(lo, hi)
-        if inc is not None:
-            cmds.append(f"layer.{prefix}.inc = {inc};")
-    return cmds
 
 
 def _set_axis_title_verified(
@@ -476,6 +415,17 @@ def apply_publication_style(
         modify_source_labels: permit that source-column change.
         legend_position: top-left, top-right, bottom-left, bottom-right.
     Returns a summary of the applied styling."""
+    return _apply_publication_style(
+        graph_name, x_label, y_label, x_min, x_max, y_min, y_max,
+        legend_entries, legend_position, modify_source_labels,
+    )
+
+
+def _apply_publication_style(
+    graph_name, x_label="", y_label="", x_min=None, x_max=None,
+    y_min=None, y_max=None, legend_entries="", legend_position="top-right",
+    modify_source_labels=False, *, show_legend=True,
+):
     if legend_entries and not modify_source_labels:
         raise ValueError("Custom legend entries change source column Long Names; pass modify_source_labels=True only if that change is intended.")
     safe_graph_name = labtalk_name(graph_name, "graph_name")
@@ -591,18 +541,22 @@ def apply_publication_style(
             graph_layer_execute(safe_graph_name, f"set {pname} -cf {current_color};")
         time.sleep(0.2)
 
-    # 8. Legend — reconstruct; do not mutate source labels by default.
-    execute_labtalk(f"win -a {safe_graph_name}; legend -r;")
-    time.sleep(0.3)
-
-    if legend_entries:
-        entry_list = [f"\\b({e.strip()})" for e in legend_entries.split(",")]
-        set_legend_entries(safe_graph_name, entry_list)
+    if show_legend:
+        execute_labtalk(f"win -a {safe_graph_name}; legend -r;")
         time.sleep(0.3)
-    execute_labtalk('legend.fsize = 14; legend.font$ = "Times New Roman"; legend.background = 0;')
-    placement = place_legend_avoiding_data(safe_graph_name, safe_legend_position)
+        if legend_entries:
+            entry_list = [f"\\b({e.strip()})" for e in legend_entries.split(",")]
+            set_legend_entries(safe_graph_name, entry_list)
+            time.sleep(0.3)
+        execute_labtalk('legend.fsize = 14; legend.font$ = "Times New Roman"; legend.background = 0;')
+        placement = place_legend_avoiding_data(safe_graph_name, safe_legend_position)
+        legend_summary = f"borderless legend ({placement})"
+        if placement.startswith("outside"):
+            legend_summary += " — moved outside the frame to avoid the data"
+    else:
+        set_legend(safe_graph_name, visible=False)
+        legend_summary = "legend hidden"
 
-    moved_out = " — moved outside the frame to avoid the data" if placement.startswith("outside") else ""
     if data_index == 0:
         # Axes/frame/labels above still applied, but no data plot was found to
         # style — do not let that read as full success. On a graph loaded from
@@ -647,7 +601,7 @@ def apply_publication_style(
         f"Publication style applied to {safe_graph_name}: "
         f"{data_index} data plots styled (contrasting palette, {_PUB_LINE_WIDTH_PT} pt lines), "
         f"{labels_phrase}, inward ticks, closed frame, no grid, "
-        f"borderless legend ({placement}){moved_out}{grouping_note}{cosmetic_note}"
+        f"{legend_summary}{grouping_note}{cosmetic_note}"
     )
 
 

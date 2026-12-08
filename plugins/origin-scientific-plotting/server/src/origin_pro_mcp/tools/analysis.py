@@ -1,8 +1,10 @@
 import json
 import math
+from itertools import count, zip_longest
 
 from ..app import mcp
 from ..missing import is_origin_missing
+from ..worksheet_block import read_worksheet_block, read_worksheet_column
 from ..origin_connection import (
     activate_window,
     execute_labtalk,
@@ -10,6 +12,7 @@ from ..origin_connection import (
     get_lt_var,
     get_origin,
     require_worksheet,
+    sheet_names,
     workbook_names,
 )
 from ..labtalk_safe import labtalk_choice, labtalk_name, positive_column, positive_int
@@ -29,34 +32,74 @@ def _ncols() -> int:
 
 def _read_column(book: str, sheet: str, col: int) -> list:
     """Read one column's real (non-missing) numeric values."""
-    data = get_origin().GetWorksheet(f"[{book}]{sheet}")
-    if not isinstance(data, (list, tuple)):
-        return []
-    vals = []
-    for row in data:
-        if col - 1 < len(row):
-            v = row[col - 1]
-            if isinstance(v, (int, float)) and math.isfinite(v) and not is_origin_missing(v):
-                vals.append(float(v))
-    return vals
+    data = read_worksheet_column(get_origin(), f"[{book}]{sheet}", col)
+    return [float(value) for value in data
+            if isinstance(value, (int, float)) and math.isfinite(value) and not is_origin_missing(value)]
+
+
+def _prepare_curve_result(data_book, data_sheet, x_col, y_col, prefix, minimum_pairs):
+    """Copy aligned numeric inputs before any native operation can modify a sheet."""
+    book = labtalk_name(data_book, "data_book")
+    sheet = labtalk_name(data_sheet, "data_sheet")
+    sx = positive_column(x_col, "x_col")
+    sy = positive_column(y_col, "y_col")
+    origin = get_origin()
+    source = require_worksheet(book, sheet)
+    x = read_worksheet_column(origin, source, sx)
+    y = read_worksheet_column(origin, source, sy)
+    pairs = list(zip_longest(x, y))
+    for row, pair in enumerate(pairs, 1):
+        if any(value is not None and (
+            isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+        ) for value in pair):
+            raise ValueError(f"Expected numeric X/Y data at row {row} in {source}.")
+    paired = sum(xval is not None and yval is not None for xval, yval in pairs)
+    if paired < minimum_pairs:
+        raise ValueError(f"{source} has {paired} numeric X/Y pairs; at least {minimum_pairs} are required.")
+
+    result_book, result_sheet = _create_result_sheet(book, prefix)
+    from .worksheet import _write_worksheet_columns
+    x_aligned, y_aligned = (list(column) for column in zip(*pairs))
+    _write_worksheet_columns(result_book, result_sheet, [x_aligned, y_aligned], "X,Y")
+    _activate_sheet(result_book, result_sheet)
+    target = f"[{result_book}]{result_sheet}"
+    if get_lt_str("wks.name$") != result_sheet:
+        raise RuntimeError(f"Origin did not activate result sheet {target}.")
+    if not execute_labtalk("wks.col1.type = 4; wks.col2.type = 1;"):
+        raise RuntimeError(f"Origin could not set X/Y designations on {target}.")
+    return target, x_aligned
+
+
+def _verify_curve_result(target, column, expected_x):
+    origin = get_origin()
+    got_x = read_worksheet_column(origin, target, 1)
+    for expected, actual in zip_longest(expected_x, got_x):
+        if expected is None and actual is None:
+            continue
+        if not isinstance(actual, (int, float)) or expected is None or not math.isclose(expected, actual, rel_tol=1e-13):
+            raise RuntimeError(f"Origin did not retain the aligned X data in {target}.")
+    values = read_worksheet_column(origin, target, column)
+    if len(values) > len(expected_x):
+        raise RuntimeError(f"Origin returned more result rows than source rows in {target}.")
+    if not any(isinstance(value, (int, float)) and math.isfinite(value) for value in values):
+        raise RuntimeError(f"Origin returned no finite result in column {column} of {target}.")
 
 
 def _integrate_impl(data_book: str, data_sheet: str, x_col: int, y_col: int) -> str:
     """Integrate Y over X (area under the curve).
 
     Returns:
-        JSON with the integrated area
+        JSON with the integrated area and its result sheet
     """
-    safe_book = labtalk_name(data_book, "data_book")
-    safe_sheet = labtalk_name(data_sheet, "data_sheet")
-    sx = positive_column(x_col, "x_col")
-    sy = positive_column(y_col, "y_col")
-    _activate_sheet(safe_book, safe_sheet)
-    execute_labtalk(f"wks.col{sx}.type = 4; wks.col{sy}.type = 1;")
-    if not execute_labtalk(f"integ1 iy:=({sx},{sy}) type:=math;"):
-        msg = f"Integration failed on [{safe_book}]{safe_sheet} ({sx},{sy})."
-        raise ValueError(msg)
-    return json.dumps({"area": get_lt_var("integ1.area")})
+    target, x = _prepare_curve_result(data_book, data_sheet, x_col, y_col, "Integral", 2)
+    out = _ncols() + 1
+    if not execute_labtalk(f"integ1 iy:={target}!(1,2) type:=math;"):
+        raise ValueError(f"Origin integration failed. Inspect result sheet {target}.")
+    area = get_lt_var("integ1.area")
+    if not math.isfinite(area) or is_origin_missing(area):
+        raise RuntimeError(f"Origin did not return a finite integral for {target}.")
+    _verify_curve_result(target, out, x)
+    return json.dumps({"area": area, "sheet": target, "result_column": out, "rows": len(x)}, allow_nan=False)
 
 
 def _differentiate_impl(data_book: str, data_sheet: str, x_col: int, y_col: int) -> str:
@@ -65,19 +108,15 @@ def _differentiate_impl(data_book: str, data_sheet: str, x_col: int, y_col: int)
     Returns:
         Success message naming the new derivative column
     """
-    safe_book = labtalk_name(data_book, "data_book")
-    safe_sheet = labtalk_name(data_sheet, "data_sheet")
-    sx = positive_column(x_col, "x_col")
-    sy = positive_column(y_col, "y_col")
-    _activate_sheet(safe_book, safe_sheet)
-    execute_labtalk(f"wks.col{sx}.type = 4; wks.col{sy}.type = 1;")
+    target, x = _prepare_curve_result(data_book, data_sheet, x_col, y_col, "Derivative", 2)
     out = _ncols() + 1
-    execute_labtalk("wks.addCol();")
-    if not execute_labtalk(f"differentiate iy:=({sx},{sy}) oy:=({sx},{out});"):
-        msg = f"Differentiation failed on [{safe_book}]{safe_sheet} ({sx},{sy})."
-        raise ValueError(msg)
+    if not execute_labtalk("wks.addCol();"):
+        raise RuntimeError(f"Origin could not create the derivative column in {target}.")
+    if not execute_labtalk(f"differentiate iy:={target}!(1,2) oy:={target}!(1,{out});"):
+        raise ValueError(f"Origin differentiation failed. Inspect result sheet {target}.")
+    _verify_curve_result(target, out, x)
     execute_labtalk(f'wks.col{out}.lname$ = "dY/dX";')
-    return f"Derivative written to column {out} of [{safe_book}]{safe_sheet}"
+    return f"Derivative written to column {out} of {target}"
 
 
 def _smooth_impl(
@@ -97,24 +136,22 @@ def _smooth_impl(
     Returns:
         Success message naming the new smoothed column
     """
-    safe_book = labtalk_name(data_book, "data_book")
-    safe_sheet = labtalk_name(data_sheet, "data_sheet")
-    sx = positive_column(x_col, "x_col")
-    sy = positive_column(y_col, "y_col")
     safe_method = labtalk_choice(method.lower(), _SMOOTH_METHODS, "method")
     safe_window = positive_int(window, "window")
-    _activate_sheet(safe_book, safe_sheet)
-    execute_labtalk(f"wks.col{sx}.type = 4; wks.col{sy}.type = 1;")
+    if safe_window < 3 or safe_window % 2 == 0:
+        raise ValueError("Smoothing window must be an odd integer of at least 3 points.")
+    target, x = _prepare_curve_result(data_book, data_sheet, x_col, y_col, "Smoothed", safe_window)
     out = _ncols() + 1
-    execute_labtalk("wks.addCol();")
+    if not execute_labtalk("wks.addCol();"):
+        raise RuntimeError(f"Origin could not create the smoothed column in {target}.")
     mid = _SMOOTH_METHODS[safe_method]
     if not execute_labtalk(
-        f"smooth iy:=({sx},{sy}) method:={mid} npts:={safe_window} oy:=({sx},{out});"
+        f"smooth iy:={target}!(1,2) method:={mid} npts:={safe_window} oy:={target}!(1,{out});"
     ):
-        msg = f"Smoothing failed on [{safe_book}]{safe_sheet} ({sx},{sy})."
-        raise ValueError(msg)
+        raise ValueError(f"Origin smoothing failed. Inspect result sheet {target}.")
+    _verify_curve_result(target, out, x)
     execute_labtalk(f'wks.col{out}.lname$ = "Smoothed";')
-    return f"Smoothed curve ({safe_method}, {safe_window} pts) written to column {out}"
+    return f"Smoothed curve ({safe_method}, {safe_window} pts) written to column {out} of {target}"
 
 
 def _interpolate_impl(
@@ -148,30 +185,34 @@ def _interpolate_impl(
         msg = f"Column {sx} of [{safe_book}]{safe_sheet} has too few X values."
         raise ValueError(msg)
     x_min, x_max = min(xvals), max(xvals)
-    step = (x_max - x_min) / (safe_n - 1) if safe_n > 1 else 0
+    if not x_max > x_min:
+        raise ValueError(f"Column {sx} of [{safe_book}]{safe_sheet} has only one distinct X value.")
+    if safe_n == 1:
+        grid = [x_min]
+    else:
+        grid = [x_min * (1 - index / (safe_n - 1)) + x_max * index / (safe_n - 1)
+                for index in range(safe_n - 1)] + [x_max]
     o = get_origin()
-    # Always create a new result workbook. Origin uniquifies this name if the
-    # user already has an Interp book; never clear an existing workbook.
-    out_name = o.CreatePage(2, "Interp", "origin")
-    if not out_name:
-        raise ValueError("Origin could not create an interpolation result workbook.")
-    created = True
-    execute_labtalk(f'win -a {out_name}; page.active$ = "Sheet1"; col(1) = data({x_min}, {x_max}, {step});')
+    from .worksheet import _write_worksheet_columns, create_worksheet
+
+    created = json.loads(create_worksheet("Interp"))
+    out_name, out_sheet = created["name"], created["sheet"]
+    result_target = f"[{out_name}]{out_sheet}"
+    _write_worksheet_columns(out_name, out_sheet, [grid], "X")
     cmd = (
-        f"interp1 ix:=[{out_name}]Sheet1!col(1) "
+        f"interp1 ix:={result_target}!col(1) "
         f"iy:=[{safe_book}]{safe_sheet}!({sx},{sy}) "
-        f"ox:=[{out_name}]Sheet1!col(2) method:={safe_method};"
+        f"ox:={result_target}!col(2) method:={safe_method};"
     )
     if not execute_labtalk(cmd):
-        # Only delete the book if THIS call created it — never destroy a
-        # pre-existing reused Interp book.
-        if created:
-            execute_labtalk(f"win -cd {out_name};")
-        msg = f"Interpolation failed on [{safe_book}]{safe_sheet} ({sx},{sy})."
-        raise ValueError(msg)
-    new_x = _read_column(out_name, "Sheet1", 1)
-    new_y = _read_column(out_name, "Sheet1", 2)
-    return json.dumps({"sheet": f"[{out_name}]Sheet1", "x": new_x, "y": new_y})
+        raise ValueError(f"Interpolation failed on [{safe_book}]{safe_sheet} ({sx},{sy}). Inspect {result_target}.")
+    new_x, new_y = read_worksheet_block(o, result_target, 0, safe_n - 1, 0, 1)
+    if any(actual is None or not math.isclose(expected, actual, rel_tol=1e-13)
+           for expected, actual in zip(grid, new_x)):
+        raise RuntimeError(f"Origin did not retain the interpolation X grid in {result_target}.")
+    if not any(isinstance(value, (int, float)) and math.isfinite(value) for value in new_y):
+        raise RuntimeError(f"Origin returned no numeric interpolation results in {result_target}.")
+    return json.dumps({"sheet": result_target, "x": new_x, "y": new_y}, allow_nan=False)
 
 
 def _fft_impl(data_book: str, data_sheet: str, x_col: int, y_col: int) -> str:
@@ -187,74 +228,61 @@ def _fft_impl(data_book: str, data_sheet: str, x_col: int, y_col: int) -> str:
     safe_sheet = labtalk_name(data_sheet, "data_sheet")
     sx = positive_column(x_col, "x_col")
     sy = positive_column(y_col, "y_col")
-    _activate_sheet(safe_book, safe_sheet)
-    # fft1's `ix` below is fed only the Y column, with no explicit `interval`
-    # (Origin's default is <Auto>). Designating x_col/y_col as X/Y here gives
-    # the Y column an associated X, and OriginLab's docs confirm Auto mode
-    # computes the sampling interval as "the average increment ... usually
-    # from the X column associated with the input signal"
-    # (docs.originlab.com/origin-help/fft1-algorithm) — so this claim holds.
-    execute_labtalk(f"wks.col{sx}.type = 4; wks.col{sy}.type = 1;")
-    out_sheet = "FFTResult"
-    execute_labtalk(f"win -a {safe_book};")
-    if not execute_labtalk(f"fft1 ix:=col({sy}) rd:=[{safe_book}]{out_sheet}!;"):
-        msg = f"FFT failed on [{safe_book}]{safe_sheet} col {sy}."
-        raise ValueError(msg)
-    # Identify Frequency and Amplitude columns by long name.
-    freq = _find_named_column(safe_book, out_sheet, "freq")
-    amp = _find_named_column(safe_book, out_sheet, "amplitude") or _find_named_column(
-        safe_book, out_sheet, "magnitude"
-    )
-    dominant = None
-    if freq and amp:
-        fvals = _read_column(safe_book, out_sheet, freq)
-        avals = _read_column(safe_book, out_sheet, amp)
-        if fvals and avals:
-            n = min(len(fvals), len(avals))
-            # skip DC (index 0)
-            peak_i = max(range(1, n), key=lambda i: avals[i]) if n > 1 else 0
-            dominant = fvals[peak_i]
-    return json.dumps(
-        {"spectrum_sheet": f"[{safe_book}]{out_sheet}", "dominant_frequency": dominant}
-    )
+    source = require_worksheet(safe_book, safe_sheet)
+    origin = get_origin()
+    xs = read_worksheet_column(origin, source, sx)
+    ys = read_worksheet_column(origin, source, sy)
+    if len(xs) != len(ys) or len(xs) < 2:
+        raise ValueError(f"FFT needs at least two aligned X/Y rows in {source}.")
+    if any(not isinstance(value, (int, float)) or not math.isfinite(value)
+           for column in (xs, ys) for value in column):
+        raise ValueError(f"FFT needs finite numeric values without gaps in {source}.")
+    interval = (xs[-1] - xs[0]) / (len(xs) - 1)
+    # Account for floating-point resolution when X uses a large absolute timestamp.
+    tolerance = max(math.ulp(xs[0]), math.ulp(xs[-1])) * 4
+    if not math.isfinite(interval) or interval <= 0 or any(
+        right <= left or not math.isclose(right - left, interval, rel_tol=1e-8, abs_tol=tolerance)
+        for left, right in zip(xs, xs[1:])
+    ):
+        raise ValueError(f"FFT needs increasing, equally spaced X values in column {sx} of {source}.")
+
+    book, sheet = _create_result_sheet(safe_book, "FFTResult")
+    target = f"[{book}]{sheet}"
+    if not execute_labtalk(f"fft1 ix:={source}!col({sy}) interval:={interval} rd:={target}!;"):
+        raise ValueError(f"FFT failed on {source} column {sy}. Inspect {target}.")
+    freq = _find_named_column(book, sheet, "freq", "频率")
+    amp = _find_named_column(book, sheet, "amplitude", "振幅") or _find_named_column(book, sheet, "magnitude", "幅度")
+    if freq is None or amp is None:
+        raise RuntimeError(f"Origin did not return readable frequency and amplitude columns in {target}.")
+    fvals = read_worksheet_column(origin, target, freq)
+    avals = read_worksheet_column(origin, target, amp)
+    if not fvals or len(fvals) != len(avals):
+        raise RuntimeError(f"Origin did not return aligned FFT frequency and amplitude in {target}.")
+    positive = [(f, amplitude) for f, amplitude in zip(fvals, avals)
+                if isinstance(f, (int, float)) and f > 0 and math.isfinite(f)
+                and isinstance(amplitude, (int, float)) and math.isfinite(amplitude)]
+    dominant = max(positive, key=lambda point: point[1])[0] if positive else None
+    return json.dumps({"spectrum_sheet": target, "dominant_frequency": dominant}, allow_nan=False)
 
 
-def _find_named_column(book: str, sheet: str, keyword: str):
+def _find_named_column(book: str, sheet: str, *keywords: str):
     """1-based index of the first column whose long name contains keyword."""
     execute_labtalk(f'win -a {book}; page.active$ = "{sheet}";')
     n = _ncols()
     for i in range(1, n + 1):
         lname = get_lt_str(f"wks.col{i}.lname$").lower()
-        if keyword in lname:
+        if any(keyword in lname for keyword in keywords):
             return i
     return None
 
 
-# Stable long names tagging find_peaks' own output columns so repeat calls
-# reuse them instead of appending a new pair each time (item 11). pkfind also
-# emits a disposable "Center Peaks Indices" column we never asked for (and
-# cannot suppress — every oindex/oidx option probed makes pkfind fail); it is
-# deleted each call so it can't accumulate.
-_PEAK_X_LNAME = "Peak X"
-_PEAK_Y_LNAME = "Peak Y"
-_PEAK_INDEX_PREFIX = "Center Peaks Indices"
-
-
-def _delete_columns_by_lname(
-    book: str, sheet: str, *, names: tuple = (), prefixes: tuple = ()
-) -> None:
-    """Delete every column whose long name is in `names` or starts with any of
-    `prefixes`, highest index first (so deletions don't shift the ones still to
-    remove). No-op when none match."""
-    execute_labtalk(f'win -a {book}; page.active$ = "{sheet}";')
-    n = _ncols()
-    targets = []
-    for i in range(1, n + 1):
-        ln = get_lt_str(f"wks.col{i}.lname$")
-        if ln in names or any(ln.startswith(p) for p in prefixes):
-            targets.append(i)
-    for i in sorted(targets, reverse=True):
-        execute_labtalk(f"delete col({i});")
+def _create_result_sheet(book, prefix):
+    from .worksheet import create_worksheet
+    existing = {name.casefold() for name in sheet_names(book)}
+    candidates = (prefix if index == 1 else f"{prefix}{index}" for index in count(1))
+    name = next(candidate for candidate in candidates if candidate.casefold() not in existing)
+    created = json.loads(create_worksheet(book, name))
+    return created["name"], created["sheet"]
 
 
 def _find_peaks_impl(
@@ -272,7 +300,7 @@ def _find_peaks_impl(
         local_points: neighborhood size for the local-maximum search
 
     Returns:
-        JSON list of {x, y} peak positions
+        JSON peak positions and the new worksheet containing the native result
     """
     safe_book = labtalk_name(data_book, "data_book")
     safe_sheet = labtalk_name(data_sheet, "data_sheet")
@@ -281,54 +309,48 @@ def _find_peaks_impl(
     dir_map = {"positive": "p", "negative": "n", "both": "b"}
     safe_dir = labtalk_choice(direction.lower(), dir_map, "direction")
     safe_npts = positive_int(local_points, "local_points")
-    _activate_sheet(safe_book, safe_sheet)
-    # Clamp the local-maximum window to the data length. pkfind's local-max test
-    # compares each point to `npts` neighbors, so on a short spectrum a default
-    # npts=10 leaves no point that can qualify — the search returns an
-    # unactionable failure. Live-probed on an 11-point Gaussian: npts up to
-    # (n-2)//2 (=4 here) find the peak; (n-1)//2 (=5) already fails — so clamp to
-    # (n-2)//2.
-    n_points = len(_read_column(safe_book, safe_sheet, sy))
+    origin = get_origin()
+    source = require_worksheet(safe_book, safe_sheet)
+    x_data = read_worksheet_column(origin, source, sx)
+    y_data = read_worksheet_column(origin, source, sy)
+    pairs = list(zip_longest(x_data, y_data))
+    for row, pair in enumerate(pairs, 1):
+        if any(value is not None and (not isinstance(value, (int, float)) or not math.isfinite(value))
+               for value in pair):
+            raise ValueError(f"Peak finding needs numeric X and Y in {source}; invalid value at row {row}.")
+    n_points = sum(x is not None and y is not None for x, y in pairs)
     if n_points < 3:
-        msg = (
-            f"find_peaks needs at least 3 numeric points in column {sy} of "
-            f"[{safe_book}]{safe_sheet}; found {n_points}."
-        )
-        raise ValueError(msg)
-    max_npts = max(1, (n_points - 2) // 2)
-    npts_used = min(safe_npts, max_npts)
-    execute_labtalk(f"wks.col{sx}.type = 4; wks.col{sy}.type = 1;")
-    # Reuse our own two output columns (item 11 orphan hygiene): delete any
-    # "Peak X"/"Peak Y" columns (and stray index columns) a prior find_peaks
-    # run left, then add a fresh pair at the end. Net column count is unchanged
-    # across repeat calls (and a fresh pair means a fewer-peak result leaves no
-    # stale rows behind).
-    _delete_columns_by_lname(
-        safe_book, safe_sheet,
-        names=(_PEAK_X_LNAME, _PEAK_Y_LNAME), prefixes=(_PEAK_INDEX_PREFIX,),
-    )
+        raise ValueError(f"Peak finding needs at least three finite X/Y pairs in {source}; found {n_points}.")
+    npts_used = min(safe_npts, max(1, (n_points - 2) // 2))
+
+    # pkfind may append an index column by default. Run against a result-sheet
+    # copy, so the source data, column labels and designations are preserved.
+    book, sheet = _create_result_sheet(safe_book, "Peaks")
+    target = f"[{book}]{sheet}"
+    from .worksheet import _write_worksheet_columns
+    _write_worksheet_columns(book, sheet, [list(column) for column in zip(*pairs)], "X,Y")
+    _activate_sheet(book, sheet)
+    if get_lt_str("wks.name$") != sheet:
+        raise RuntimeError(f"Origin did not activate peak result sheet {target}.")
     cx = _ncols() + 1
     cy = cx + 1
-    execute_labtalk("wks.addCol(); wks.addCol();")
+    if not execute_labtalk("wks.col1.type = 4; wks.col2.type = 1; wks.addCol(); wks.addCol();"):
+        raise RuntimeError(f"Origin could not prepare peak output columns in {target}.")
     cmd = (
-        f"pkfind iy:=({sx},{sy}) dir:={dir_map[safe_dir]} method:=max npts:={npts_used} "
+        f"pkfind iy:=(1,2) dir:={dir_map[safe_dir]} method:=max npts:={npts_used} "
         f"ocenter_x:=col({cx}) ocenter_y:=col({cy}) oleft:=<none> oright:=<none>;"
     )
     if not execute_labtalk(cmd):
-        msg = f"Peak finding failed on [{safe_book}]{safe_sheet} ({sx},{sy})."
-        raise ValueError(msg)
-    # Tag the output columns so the NEXT call recognizes and reuses them (set
-    # after pkfind, which can overwrite the long name).
-    execute_labtalk(f'wks.col{cx}.lname$ = "{_PEAK_X_LNAME}"; wks.col{cy}.lname$ = "{_PEAK_Y_LNAME}";')
-    xs = _read_column(safe_book, safe_sheet, cx)
-    ys = _read_column(safe_book, safe_sheet, cy)
-    # Drop pkfind's uninvited index column now that the peaks are read (its
-    # position is after cx/cy, so this does not disturb them).
-    _delete_columns_by_lname(safe_book, safe_sheet, prefixes=(_PEAK_INDEX_PREFIX,))
+        raise ValueError(f"Peak finding failed for {source}. Inspect {target}.")
+    execute_labtalk(f'wks.col{cx}.lname$ = "Peak X"; wks.col{cy}.lname$ = "Peak Y";')
+    xs = read_worksheet_column(origin, target, cx)
+    ys = read_worksheet_column(origin, target, cy)
+    if (len(xs) != len(ys) or any(not isinstance(value, (int, float)) or not math.isfinite(value)
+                                 for series in (xs, ys) for value in series)):
+        raise RuntimeError(f"Origin returned unaligned or nonnumeric peak coordinates in {target}.")
     peaks = [{"x": x, "y": y} for x, y in zip(xs, ys)]
-    return json.dumps(
-        {"peaks": peaks, "count": len(peaks), "local_points_used": npts_used}
-    )
+    return json.dumps({"peaks": peaks, "count": len(peaks), "local_points_used": npts_used,
+                       "sheet": target}, allow_nan=False)
 
 
 def _column_statistics_impl(data_book: str, data_sheet: str, col: int) -> str:
@@ -418,32 +440,44 @@ def _frequency_count_impl(
     safe_book = labtalk_name(data_book, "data_book")
     safe_sheet = labtalk_name(data_sheet, "data_sheet")
     safe_col = positive_column(col, "col")
+    if not all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+               for value in (bin_min, bin_max, bin_size)):
+        raise ValueError("Frequency bin bounds and width must be finite numbers.")
     if bin_size <= 0:
-        msg = "bin_size must be positive."
-        raise ValueError(msg)
+        raise ValueError("bin_size must be positive.")
     if bin_max <= bin_min:
-        msg = "bin_max must be greater than bin_min."
-        raise ValueError(msg)
-    _activate_sheet(safe_book, safe_sheet)
-    out = "FreqCount"
-    if get_origin().FindWorksheet(f"[{safe_book}]{out}") is not None:
-        execute_labtalk(f"win -a {safe_book}; layer -d {out};")
+        raise ValueError("bin_max must be greater than bin_min.")
+    source = require_worksheet(safe_book, safe_sheet)
+    sample_count = len(_read_column(safe_book, safe_sheet, safe_col))
+    if not sample_count:
+        raise ValueError(f"Column {safe_col} of {source} contains no finite observations.")
+
+    book, sheet = _create_result_sheet(safe_book, "FreqCount")
+    target = f"[{book}]{sheet}"
     cmd = (
-        f"freqcounts irng:=col({safe_col}) min:={bin_min} max:={bin_max} "
-        f"stepby:=0 inc:={bin_size} outleft:=1 outright:=1 rd:=[{safe_book}]{out}!;"
+        f"freqcounts irng:={source}!col({safe_col}) min:={bin_min} max:={bin_max} "
+        f"stepby:=0 inc:={bin_size} outleft:=1 outright:=1 "
+        f"center:=1 end:=1 count:=1 cumulcount:=1 freq:=0 cumulfreq:=0 rd:={target}!;"
     )
     if not execute_labtalk(cmd):
-        msg = f"Frequency count failed on [{safe_book}]{safe_sheet} col {safe_col}."
-        raise ValueError(msg)
-    centers = _read_column(safe_book, out, 1)
-    ends = _read_column(safe_book, out, 2)
-    counts = _read_column(safe_book, out, 3)
-    cumulative = _read_column(safe_book, out, 4)
-    bins = [
-        {"center": c, "end": e, "count": n, "cumulative": cu}
-        for c, e, n, cu in zip(centers, ends, counts, cumulative)
-    ]
-    return json.dumps({"sheet": f"[{safe_book}]{out}", "bins": bins})
+        raise ValueError(f"Frequency count failed for {source} column {safe_col}. Inspect {target}.")
+    origin = get_origin()
+    columns = [read_worksheet_column(origin, target, index) for index in range(1, 5)]
+    if len({len(column) for column in columns}) != 1 or not columns[0]:
+        raise RuntimeError(f"Origin did not return aligned frequency columns in {target}.")
+    bins = []
+    total = 0
+    for row in zip(*columns):
+        if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in row):
+            raise RuntimeError(f"Origin returned an unreadable bin in {target}.")
+        center, end, n, cumulative = row
+        total += n
+        if n < 0 or n % 1 or cumulative != total:
+            raise RuntimeError(f"Frequency counts or cumulative counts do not agree in {target}.")
+        bins.append({"center": center, "end": end, "count": n, "cumulative": cumulative})
+    if total != sample_count:
+        raise RuntimeError(f"Frequency counts in {target} sum to {total}; expected {sample_count}.")
+    return json.dumps({"sheet": target, "bins": bins}, allow_nan=False)
 
 
 # --- Consolidated dispatchers (Phase 2) ---------------------------------------
@@ -472,10 +506,11 @@ def transform(
     Args:
         data_book, data_sheet: source workbook and sheet.
         x_col, y_col: 1-based columns.
-        method: "integrate" (area -> {area}), "differentiate" (dY/dX, new
-            column), "smooth" (new column), "interpolate" (evenly spaced X ->
-            {sheet,x,y}), "fft" (-> {spectrum_sheet,dominant_frequency}),
-            "find_peaks" (maxima -> {peaks,count}).
+        method: "integrate" (area and cumulative output), "differentiate" (dY/dX),
+            or "smooth" create fresh result sheets with aligned X/Y copies.
+            "interpolate" (evenly spaced X ->
+            {sheet,x,y}), "fft" (uniformly sampled real XY -> spectrum sheet),
+            "find_peaks" (maxima -> {peaks,count,sheet}).
         window_size: smoothing window in points, odd (smooth; default 5);
             smooth_method: savitzky_golay (default), adjacent or binomial.
         num_points: output points (interpolate; default 100); interp_method:

@@ -5,6 +5,7 @@ import tempfile
 import uuid
 
 from ..app import mcp
+from ..output_file import new_output_file
 from ..origin_connection import (
     activate_window,
     execute_labtalk,
@@ -53,6 +54,7 @@ PLOT_TYPES = {
 
 # Take a single Y column instead of an X,Y pair.
 _Y_ONLY_TYPES = {"histogram", "box"}
+_ROW_RANGE_TYPES = {"scatter", "line", "line+symbol", "column"}
 # Need X, Y, Z columns and are drawn with plotxyz.
 _XYZ_TYPES = {"contour", "3d_scatter"}
 # OpenGL 3D types that must own their graph window — plotting them into a
@@ -92,6 +94,117 @@ def export_graph_to_file(graph_name: str, file_path: str, format: str = "png") -
     )
 
 
+def validate_create_graph_params(
+    graph_name,
+    data_book,
+    data_sheet,
+    x_col,
+    y_col,
+    plot_type="scatter",
+    y_error_col=0,
+    z_col=0,
+    title="",
+    template="",
+    start_row=None,
+    end_row=None,
+):
+    """Check ``create_graph``'s arguments that need NO Origin session.
+
+    Pure: validates the window/book/sheet names, the 1-based columns,
+    ``plot_type`` (via the one PLOT_TYPES table) and the shape of
+    ``y_error_col``/``title``/``template``/``z_col``, then returns the values
+    ``create_graph`` proceeds with (``ptype`` is the numeric plot ID). It reads
+    no files and never opens Origin. The source and template are checked separately.
+    Batch entry points call this for the WHOLE task list first, so a bad later
+    item cannot leave a graph behind.
+    """
+    if title:
+        from .text_annotations import annotation_text
+        annotation_text(title)
+    if template and not isinstance(template, str):
+        raise ValueError("template must be a path string.")
+    checked = {
+        "graph_name": labtalk_name(graph_name, "graph_name"),
+        "data_book": labtalk_name(data_book, "data_book"),
+        "data_sheet": labtalk_name(data_sheet, "data_sheet"),
+        "x_col": positive_column(x_col, "x_col"),
+        "y_col": positive_column(y_col, "y_col"),
+        "y_error_col": 0,
+        "z_col": 0,
+        "title": title,
+        "template": windows_path(template, "template") if template else "",
+    }
+    if not isinstance(plot_type, str):
+        raise ValueError("plot_type must be a string.")
+    safe_plot_type = labtalk_choice(plot_type, PLOT_TYPES, "plot_type")
+    checked["plot_type"] = safe_plot_type
+    checked["ptype"] = PLOT_TYPES[safe_plot_type]
+    checked["start_row"], checked["end_row"] = _validate_plot_rows(safe_plot_type, start_row, end_row)
+    if safe_plot_type in _XYZ_TYPES:
+        if template:
+            msg = (
+                f"create_graph(template=...) supports 2D XY plot types only, "
+                f"not '{safe_plot_type}'."
+            )
+            raise ValueError(msg)
+        if not isinstance(z_col, int) or isinstance(z_col, bool) or z_col < 1:
+            msg = f"plot_type '{safe_plot_type}' requires z_col (1-based Z column)."
+            raise ValueError(msg)
+        checked["z_col"] = positive_column(z_col, "z_col")
+    if isinstance(y_error_col, bool) or not isinstance(y_error_col, int):
+        raise ValueError("y_error_col must be a 1-based column index (0 = none).")
+    if y_error_col < 0:
+        raise ValueError("y_error_col must be a 1-based column index (0 = none).")
+    if y_error_col > 0:
+        checked["y_error_col"] = positive_column(y_error_col, "y_error_col")
+        if safe_plot_type not in _Y_ONLY_TYPES | _XYZ_TYPES and y_error_col in (x_col, y_col):
+            raise ValueError("y_error_col must differ from x_col and y_col.")
+    return checked
+
+
+def _validate_plot_rows(plot_type, start_row, end_row):
+    if start_row is None and end_row is None:
+        return None, None
+    if plot_type not in _ROW_RANGE_TYPES:
+        raise ValueError(f"Row ranges are not supported for plot_type {plot_type!r}.")
+    start = positive_int(start_row, "start_row")
+    end = positive_int(end_row, "end_row")
+    if end < start:
+        raise ValueError("end_row must be greater than or equal to start_row.")
+    return start, end
+
+
+def _check_graph_source(params, origin):
+    """Check a validated task against the actual worksheet before making edits."""
+    book, sheet = params["data_book"], params["data_sheet"]
+    target = f"[{book}]{sheet}"
+    worksheet = origin.FindWorksheet(target)
+    if worksheet is None:
+        raise ValueError(f"Worksheet {target} not found.")
+    plot_type = params["plot_type"]
+    roles = ["y_col"]
+    if plot_type not in _Y_ONLY_TYPES:
+        roles.append("x_col")
+    if plot_type in _XYZ_TYPES:
+        roles.append("z_col")
+    elif plot_type not in _Y_ONLY_TYPES and params["y_error_col"]:
+        roles.append("y_error_col")
+    for role in roles:
+        if params[role] > worksheet.Cols:
+            raise ValueError(f"{role} {params[role]} is outside worksheet {target}.")
+    if params["end_row"] is not None and params["end_row"] > worksheet.Rows:
+        raise ValueError(f"end_row {params['end_row']} is outside worksheet {target}.")
+    template = params["template"]
+    if template and not os.path.isfile(template):
+        raise ValueError(f"Template not found: {template}")
+
+
+def _xy_plot_reference(book, sheet, x, y, error, start, end):
+    columns = f"{x},{y},{error}" if error else f"{x},{y}"
+    rows = f"[{start}:{end}]" if start is not None else ""
+    return f"[{book}]{sheet}!({columns}){rows}"
+
+
 @mcp.tool()
 def create_graph(
     graph_name: str,
@@ -103,7 +216,9 @@ def create_graph(
     y_error_col: int = 0,
     z_col: int = 0,
     title: str = "",
-    template: str = ""
+    template: str = "",
+    start_row: int | None = None,
+    end_row: int | None = None,
 ) -> str:
     """Create a graph from worksheet columns.
 
@@ -116,54 +231,51 @@ def create_graph(
             contour and 3d_scatter. title: graph title.
         template: optional .otpu/.otp path; built FROM it, with its styling;
             2D XY only.
-    Returns {name,requested_name,renamed,plot_type}; use "name"."""
+        start_row, end_row: both required for an inclusive 1-based range in
+            scatter, line, line+symbol and column plots. Omit both for the full columns.
+    Returns the actual "name" and graph properties; a bounded plot also includes
+    its verified worksheet bindings and inclusive row range.
+    """
+    checked = validate_create_graph_params(
+        graph_name, data_book, data_sheet, x_col, y_col, plot_type,
+        y_error_col=y_error_col, z_col=z_col, title=title, template=template,
+        start_row=start_row, end_row=end_row,
+    )
     o = get_origin()
-    safe_graph_name = labtalk_name(graph_name, "graph_name")
-    safe_book = labtalk_name(data_book, "data_book")
-    safe_sheet = labtalk_name(data_sheet, "data_sheet")
-    safe_x_col = positive_column(x_col, "x_col")
-    safe_y_col = positive_column(y_col, "y_col")
-    safe_plot_type = labtalk_choice(plot_type, PLOT_TYPES, "plot_type")
-    ptype = PLOT_TYPES[safe_plot_type]
-    require_worksheet(safe_book, safe_sheet)
+    safe_graph_name = checked["graph_name"]
+    safe_book = checked["data_book"]
+    safe_sheet = checked["data_sheet"]
+    safe_x_col = checked["x_col"]
+    safe_y_col = checked["y_col"]
+    safe_plot_type = checked["plot_type"]
+    ptype = checked["ptype"]
+    safe_y_error_col = checked["y_error_col"]
+    safe_z_col = checked["z_col"]
+    _check_graph_source(checked, o)
+    start, end = checked["start_row"], checked["end_row"]
+    template_path = checked["template"]
 
-    template_path = ""
-    if template:
-        if safe_plot_type in _XYZ_TYPES:
-            msg = (
-                f"create_graph(template=...) supports 2D XY plot types only, "
-                f"not '{safe_plot_type}'."
-            )
-            raise ValueError(msg)
-        template_path = windows_path(template, "template")
-        if not os.path.isfile(template_path):
-            msg = f"Template not found: {template_path}"
-            raise ValueError(msg)
-
-    def _set_title():
+    def _set_title(actual_name):
         if title:
-            execute_labtalk(
-                f"label -n title -s {labtalk_text(title, 'title')}; "
-                "title.x = 50; title.y = 95;"
-            )
+            from .text_annotations import put_annotation
+            put_annotation(actual_name, "mcpTitle", title, 2, 3, percent=True)
 
     # Use OriginLab's typed graph/page/layer objects for common XY figures.
     # Specialized plot types and existing templates keep their proven route.
-    if (not template_path and safe_plot_type in {"scatter", "line", "line+symbol", "column"}
-            and safe_plot_type not in _Y_ONLY_TYPES | _XYZ_TYPES):
+    if start is None and not template_path and safe_plot_type in _ROW_RANGE_TYPES:
         from ..originpro_backend import is_available as _originpro_available
         if _originpro_available():
-            if y_error_col:
-                safe_error_col = positive_column(y_error_col, "y_error_col")
+            if safe_y_error_col:
+                safe_error_col = safe_y_error_col
                 _designate_error_column(safe_book, safe_sheet, safe_error_col)
             from ..originpro_backend import create_xy_graph
             name = create_xy_graph(safe_graph_name, safe_book, safe_sheet,
                                    safe_x_col, safe_y_col, safe_plot_type,
-                                   y_error_col=y_error_col)
+                                   y_error_col=safe_y_error_col)
             activate_window(name, "graph_name")
             remember_created_graph(name)
             settle_new_plots(name, expected_min_plots=1)
-            _set_title()
+            _set_title(name)
             return json.dumps({
                 "name": name,
                 "requested_name": safe_graph_name,
@@ -175,10 +287,6 @@ def create_graph(
 
     # --- XYZ plots: contour (2D) and 3d_scatter (OpenGL), via plotxyz ---
     if safe_plot_type in _XYZ_TYPES:
-        if z_col < 1:
-            msg = f"plot_type '{safe_plot_type}' requires z_col (1-based Z column)."
-            raise ValueError(msg)
-        safe_z_col = positive_column(z_col, "z_col")
         xyz = f"[{safe_book}]{safe_sheet}!({safe_x_col},{safe_y_col},{safe_z_col})"
         if safe_plot_type in _OWN_GRAPH_TYPES:
             # Activate the source sheet (a non-graph window) so plotxyz
@@ -213,7 +321,7 @@ def create_graph(
                 raise ValueError(msg)
             remember_created_graph(name)
             settle_new_plots(name, expected_min_plots=1)
-        _set_title()
+        _set_title(name)
         return json.dumps({
             "name": name,
             "requested_name": safe_graph_name,
@@ -229,14 +337,11 @@ def create_graph(
         execute_labtalk(f'page.active$ = "{safe_sheet}"; wks.col{safe_y_col}.type = 1;')
         data_ref = f"[{safe_book}]{safe_sheet}!col({safe_y_col})"
     else:
-        data_ref = f"[{safe_book}]{safe_sheet}!({safe_x_col},{safe_y_col})"
-        if y_error_col > 0:
-            safe_error_col = positive_column(y_error_col, "y_error_col")
-            _designate_error_column(safe_book, safe_sheet, safe_error_col)
-            data_ref = (
-                f"[{safe_book}]{safe_sheet}!"
-                f"({safe_x_col},{safe_y_col},{safe_error_col})"
-            )
+        if safe_y_error_col > 0:
+            _designate_error_column(safe_book, safe_sheet, safe_y_error_col)
+        data_ref = _xy_plot_reference(
+            safe_book, safe_sheet, safe_x_col, safe_y_col, safe_y_error_col, start, end,
+        )
 
     if template_path:
         # Build the graph FROM the saved template so it reproduces the styling
@@ -281,15 +386,22 @@ def create_graph(
             )
             raise ValueError(msg)
     remember_created_graph(name)
-    settle_new_plots(name, expected_min_plots=1)
+    settle_new_plots(name, expected_min_plots=2 if start is not None and safe_y_error_col else 1)
 
-    _set_title()
+    selection = {}
+    if start is not None:
+        from .plot_bindings import verify_new_plot_rows
+        selection = verify_new_plot_rows(
+            name, 0, safe_book, safe_sheet, safe_x_col, safe_y_col, safe_y_error_col, start, end,
+        )
+    _set_title(name)
     return json.dumps({
         "name": name,
         "requested_name": safe_graph_name,
         "renamed": name != safe_graph_name,
         "plot_type": safe_plot_type,
         "template": template_path or None,
+        **selection,
     })
 
 @mcp.tool()
@@ -300,7 +412,9 @@ def add_plot_to_graph(
     x_col: int,
     y_col: int,
     plot_type: str = "scatter",
-    y_error_col: int = 0
+    y_error_col: int = 0,
+    start_row: int | None = None,
+    end_row: int | None = None,
 ) -> str:
     """Add another data series to an existing graph.
 
@@ -312,39 +426,42 @@ def add_plot_to_graph(
         y_col: Y column number (1-based)
         plot_type: Plot type (scatter, line, line+symbol, etc.)
         y_error_col: Optional Y error column (1-based, 0=none)
+        start_row, end_row: inclusive, 1-based row selection for this series.
+            Omit both for the full columns.
 
     Returns:
-        Success message
+        Success message, or the verified binding and row range for a bounded plot.
     """
-    safe_graph_name = labtalk_name(graph_name, "graph_name")
-    safe_book = labtalk_name(data_book, "data_book")
-    safe_sheet = labtalk_name(data_sheet, "data_sheet")
-    safe_x_col = positive_column(x_col, "x_col")
-    safe_y_col = positive_column(y_col, "y_col")
-    safe_plot_type = labtalk_choice(plot_type, PLOT_TYPES, "plot_type")
+    checked = validate_create_graph_params(
+        graph_name, data_book, data_sheet, x_col, y_col, plot_type, y_error_col,
+        start_row=start_row, end_row=end_row,
+    )
+    safe_graph_name, safe_book, safe_sheet = (checked[key] for key in ("graph_name", "data_book", "data_sheet"))
+    safe_x_col, safe_y_col = checked["x_col"], checked["y_col"]
+    safe_plot_type = checked["plot_type"]
     if safe_plot_type in _Y_ONLY_TYPES or safe_plot_type in _XYZ_TYPES:
         msg = (
             f"add_plot_to_graph supports only X,Y plot types; "
             f"'{safe_plot_type}' must be created with create_graph."
         )
         raise ValueError(msg)
-    ptype = PLOT_TYPES[safe_plot_type]
+    ptype = checked["ptype"]
+    start, end = checked["start_row"], checked["end_row"]
+    _check_graph_source(checked, get_origin())
     require_graph(safe_graph_name)
-    require_worksheet(safe_book, safe_sheet)
-    from .style_helpers import get_plot_info
     prior_count = len(get_plot_info(safe_graph_name))
-    data_ref = f"[{safe_book}]{safe_sheet}!({safe_x_col},{safe_y_col})"
     if y_error_col > 0:
-        safe_error_col = positive_column(y_error_col, "y_error_col")
-        _designate_error_column(safe_book, safe_sheet, safe_error_col)
-        data_ref = f"[{safe_book}]{safe_sheet}!({safe_x_col},{safe_y_col},{safe_error_col})"
+        _designate_error_column(safe_book, safe_sheet, y_error_col)
 
     from ..originpro_backend import is_available as _originpro_available
-    if _originpro_available():
+    if start is None and safe_plot_type in _ROW_RANGE_TYPES and _originpro_available():
         from ..originpro_backend import add_xy_plot
         add_xy_plot(safe_graph_name, safe_book, safe_sheet, safe_x_col,
                     safe_y_col, safe_plot_type, y_error_col=y_error_col)
     else:
+        data_ref = _xy_plot_reference(
+            safe_book, safe_sheet, safe_x_col, safe_y_col, y_error_col, start, end,
+        )
         if not execute_labtalk(f"plotxy iy:={data_ref} plot:={ptype} ogl:=[{safe_graph_name}]Layer1;"):
             msg = (
                 f"Could not add plot {data_ref} to {safe_graph_name}. Check that "
@@ -352,6 +469,12 @@ def add_plot_to_graph(
             )
             raise ValueError(msg)
     settle_new_plots(safe_graph_name, expected_min_plots=prior_count + (2 if y_error_col else 1))
+    if start is not None:
+        from .plot_bindings import verify_new_plot_rows
+        selection = verify_new_plot_rows(
+            safe_graph_name, prior_count, safe_book, safe_sheet, safe_x_col, safe_y_col, y_error_col, start, end,
+        )
+        return json.dumps({"graph": safe_graph_name, "plot_type": safe_plot_type, **selection})
     return f"Added {safe_plot_type} plot to {safe_graph_name}"
 
 @mcp.tool()
@@ -748,20 +871,12 @@ def _rescale_axis_to_data(graph_name: str, axis: str, is_log: bool) -> bool:
     exponents). For a log axis, non-positive points are dropped so the range
     can't collapse to a garbage decade like 1E-9. Best-effort: returns False
     (leaving Origin's auto range) when the data can't be read."""
-    from .style_helpers import _collect_xy
+    from .plot_bindings import plotted_axis_limits
 
-    try:
-        xs, ys = _collect_xy(graph_name)
-    except Exception:
+    limits = plotted_axis_limits(graph_name, axis, is_log)
+    if limits is None or limits[0] >= limits[1]:
         return False
-    vals = [v for v in (xs if axis == "x" else ys) if v is not None]
-    if is_log:
-        vals = [v for v in vals if v > 0]
-    if len(vals) < 2:
-        return False
-    lo, hi = min(vals), max(vals)
-    if lo == hi:
-        return False
+    lo, hi = limits
     return bool(graph_layer_execute(
         graph_name, f"layer.{axis}.from = {lo}; layer.{axis}.to = {hi};"
     ))
@@ -991,20 +1106,9 @@ def _add_text_annotation_impl(
     Returns:
         Success message
     """
-    safe_graph = labtalk_name(graph_name, "graph_name")
-    safe_name = labtalk_name(name, "name")
-    if any(ch in text for ch in ('"', "\r", "\n", ";")) or not text.strip():
-        msg = "text cannot be empty or contain quotes, line breaks, or ';'."
-        raise ValueError(msg)
-    validate_text_escapes(text, "text")  # reject \q() etc. (LaTeX modal wedge)
-    require_graph(safe_graph)
-    activate_window(safe_graph, "graph_name")
-    execute_labtalk("layer1;")
-    # -p means percent of the layer frame; -a uses Cartesian data values.
-    if not execute_labtalk(f"label -a {float(x)} {float(y)} -n {safe_name} {text};"):
-        msg = f"Could not add the annotation to {safe_graph}."
-        raise ValueError(msg)
-    return f"Added annotation '{text}' at ({x}, {y}) on {safe_graph}"
+    from .text_annotations import put_annotation
+    put_annotation(graph_name, name, text, x, y)
+    return f"Added annotation '{text}' at ({x}, {y}) on {graph_name}"
 
 
 def _export_via_expgraph(
@@ -1032,42 +1136,23 @@ def _export_via_expgraph(
         path = f"{path}.{safe_format}"
     elif os.path.splitext(path)[1].lower() != f".{safe_format}":
         raise ValueError(f"File extension must match export format {safe_format}: {path}")
-    if os.path.exists(path):
-        raise ValueError(f"Export destination already exists: {path}. Choose a new path.")
-    out_dir = os.path.dirname(path)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    fname = os.path.splitext(os.path.basename(path))[0]
-    # Vector formats (pdf/eps/emf) are resolution-independent — passing a
-    # pixel size option makes expGraph fail on Origin 2020 (probe-verified),
-    # so size options are emitted only for raster formats.
-    size_opts = ""
-    if safe_format in EXPORT_RASTER_FORMATS:
-        safe_width = positive_int(width, "width")
-        size_opts = f" tr1.unit:=2 tr1.width:={safe_width}"
-    cmd = (
-        f'expGraph type:={safe_format} path:="{out_dir}" filename:="{fname}" '
-        f"overwrite:=replace{size_opts};"
-    )
+    # Pixel options apply only to raster output on Origin's expGraph.
+    raster = safe_format in EXPORT_RASTER_FORMATS
+    safe_width = positive_int(width, "width") if raster else 0
     from ..originpro_backend import is_available as _originpro_available
-    if _originpro_available():
-        from ..originpro_backend import export_graph as _originpro_export_graph
-        _originpro_export_graph(safe_graph, path, safe_format, width if safe_format in EXPORT_RASTER_FORMATS else 0)
-    else:
-        if not execute_labtalk(cmd):
-            msg = f"Origin could not export {safe_graph} to {path}."
-            raise ValueError(msg)
-    if not os.path.exists(path):
-        hint = ""
-        if path.startswith("/"):
-            hint = (
-                " This looks like a WSL/Linux path Origin (Windows) cannot write "
-                "to — use a Windows path (C:\\...) or /mnt/<drive>/... instead."
-            )
-        msg = f"Export failed: {path} was not created.{hint}"
-        raise ValueError(msg)
-    if os.path.getsize(path) == 0:
-        raise ValueError(f"Export produced an empty file: {path}. Inspect Origin and the destination before retrying.")
+
+    with new_output_file(path) as staged:
+        if _originpro_available():
+            from ..originpro_backend import export_graph as _originpro_export_graph
+            _originpro_export_graph(safe_graph, staged, safe_format, safe_width)
+        else:
+            folder, filename = os.path.split(staged)
+            fname = os.path.splitext(filename)[0]
+            size_opts = f" tr1.unit:=2 tr1.width:={safe_width}" if raster else ""
+            cmd = (f'expGraph type:={safe_format} path:="{folder}" filename:="{fname}" '
+                   f"overwrite:=replace{size_opts};")
+            if not execute_labtalk(cmd):
+                raise ValueError(f"Origin could not export {safe_graph} to {path}.")
     return path
 
 

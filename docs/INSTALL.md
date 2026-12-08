@@ -2,7 +2,7 @@
 
 ## 运行环境
 
-需要 Windows、已授权的 Origin 或 OriginPro，以及 Windows Python 3.10 或更高版本。实机测试使用 OriginPro 2026、Python 3.10.4、originpro 1.1.15 和 OriginExt 1.2.6。测试范围见[0.5.1 验证记录](../plugins/origin-scientific-plotting/UPGRADE-STATUS.md)。
+需要 Windows、已授权的 Origin 或 OriginPro，以及 Windows Python 3.10 或更高版本。实机测试使用 OriginPro 2026、Python 3.10.4、originpro 1.1.15 和 OriginExt 1.2.6。测试范围见[版本验证记录](../plugins/origin-scientific-plotting/UPGRADE-STATUS.md)。
 
 完整插件采用 stdio MCP 连接，由宿主展开 `${PLUGIN_ROOT}`。每个会话启动独立的 Origin 实例，默认后端为 `originpro`。`ORIGIN_PRO_MCP_VISIBLE=1` 使会话窗口可见。已有项目应按路径加载副本。绘图和保存完成后，`release_origin_session` 检查保存状态，再正常退出该实例。
 
@@ -44,4 +44,4 @@ codex plugin add origin-scientific-plotting@origin-research-local
 
 ## 安装包
 
-下载[完整插件 ZIP](../packages/origin-scientific-plotting-0.5.1.zip)并解压到 Windows 本地目录，保留隐藏的 `.codex-plugin` 清单。安装 `server/requirements.txt` 后，在解压目录的 `mcp.json` 中将 `command` 指向该 Python 的绝对路径，并在 `env` 中设置本机独立的 `ORIGIN_PRO_MCP_LOCKFILE`。将本地市场的 `source.path` 指向解压的插件目录，再按上文安装。直接克隆仓库可使用配置脚本完成路径设置。
+下载[完整插件 ZIP](../packages/origin-scientific-plotting-0.5.14.zip)并解压到 Windows 本地目录，保留隐藏的 `.codex-plugin` 清单。安装 `server/requirements.txt` 后，在解压目录的 `mcp.json` 中将 `command` 指向该 Python 的绝对路径，并在 `env` 中设置本机独立的 `ORIGIN_PRO_MCP_LOCKFILE`。将本地市场的 `source.path` 指向解压的插件目录，再按上文安装。直接克隆仓库可使用配置脚本完成路径设置。

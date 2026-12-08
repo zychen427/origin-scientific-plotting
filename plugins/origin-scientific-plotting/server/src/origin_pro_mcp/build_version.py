@@ -23,7 +23,7 @@ import os
 
 # Declared release of the plugin; keep in sync with plugin.json. The digest
 # suffix distinguishes two checkouts of the same declared release.
-PACKAGE_VERSION = "0.5.1"
+PACKAGE_VERSION = "0.5.14"
 
 # Bumped only when the shim<->daemon identity exchange changes shape. Old peers
 # that do not understand the exchange are reported as "unknown", never as a
@@ -40,7 +40,7 @@ def _source_files():
     for root, dirs, files in os.walk(_PACKAGE_DIR):
         dirs[:] = sorted(d for d in dirs if d != "__pycache__")
         for name in sorted(files):
-            if name.endswith(".py"):
+            if name.endswith((".py", ".c")):
                 yield os.path.join(root, name)
 
 

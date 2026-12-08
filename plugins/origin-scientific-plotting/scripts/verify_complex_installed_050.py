@@ -28,7 +28,7 @@ async def main():
         async with stdio_client(params) as (r,w):
             async with ClientSession(r,w) as session:
                 initialized=await session.initialize();item['server_version']=initialized.serverInfo.version
-                expected=os.environ.get('ORIGIN_TEST_VERSION','0.5.1')
+                expected = os.environ.get('ORIGIN_TEST_VERSION', json.loads((ROOT / 'plugin.json').read_text(encoding='utf-8'))['version'])
                 assert item['server_version'].startswith(expected+'+')
                 async def call(name, data=None):
                     response=await session.call_tool(name,data or {})

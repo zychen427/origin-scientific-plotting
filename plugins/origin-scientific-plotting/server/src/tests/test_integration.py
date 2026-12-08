@@ -11,6 +11,7 @@ daemon uses a temporary lockfile and ORIGIN_PRO_MCP_FAKE_ORIGIN=1.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -75,7 +76,7 @@ def _stop_daemon(process: subprocess.Popen, lockfile: str) -> None:
 class OldDaemonCompatibilityTests(unittest.TestCase):
     def test_unknown_old_daemon_allows_reads_refuses_writes(self):
         if not OLD_BACKUP_SRC or not os.path.isdir(os.path.join(OLD_BACKUP_SRC, "origin_pro_mcp")):
-            self.skipTest("set ORIGIN_PRO_MCP_OLD_BACKUP_SRC to the legacy server/src directory")
+            self.skipTest("old backup source not present")
         directory = tempfile.mkdtemp(prefix="origin-mcp-oldint-")
         lockfile = os.path.join(directory, "daemon.json")
         process = _spawn_daemon(OLD_BACKUP_SRC, lockfile)
@@ -163,6 +164,94 @@ class SingletonSpawnRaceTests(unittest.TestCase):
                     process.wait(timeout=5)
                 except Exception:
                     process.kill()
+            for suffix in ("", ".lock"):
+                try:
+                    os.remove(lockfile + suffix)
+                except OSError:
+                    pass
+
+
+@unittest.skipUnless(INTEGRATION, "set ORIGIN_PRO_MCP_INTEGRATION=1")
+class ShimLocalToolsStdioTests(unittest.TestCase):
+    """A real stdio shim answers file-only tools without spawning a daemon.
+
+    Uses an isolated lockfile and the in-package fake Origin, so it never
+    touches the user's daemon or a real Origin installation.
+    """
+
+    def test_local_tools_skip_the_daemon_then_a_forwarded_tool_connects(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        from openpyxl import Workbook
+
+        directory = tempfile.mkdtemp(prefix="origin-mcp-shimlocal-")
+        lockfile = os.path.join(directory, "daemon.json")
+        workbook_path = os.path.join(directory, "cells.xlsx")
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Data"
+        for row in ((1, 2), (3, 4)):
+            sheet.append(row)
+        workbook.save(workbook_path)
+        src_root = os.path.dirname(os.path.dirname(daemon_module.__file__))
+
+        async def exercise():
+            env = os.environ.copy()
+            env.update({
+                "PYTHONPATH": src_root,
+                "ORIGIN_PRO_MCP_LOCKFILE": lockfile,
+                "ORIGIN_PRO_MCP_USE_DAEMON": "1",
+                "ORIGIN_PRO_MCP_FAKE_ORIGIN": "1",
+                "ORIGIN_PRO_MCP_STATUS_LOG": "off",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONIOENCODING": "utf-8",
+            })
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=["-c", "from origin_pro_mcp.shim import run_stdio; run_stdio()"],
+                env=env, cwd=src_root)
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+
+                    def text(result):
+                        return "".join(getattr(item, "text", "")
+                                       for item in result.content)
+
+                    preview = await session.call_tool(
+                        "preview_excel_range",
+                        {"file_path": workbook_path, "sheet": "Data",
+                         "cell_range": "A1:B2"})
+                    self.assertFalse(preview.isError, text(preview))
+                    self.assertIn('"rows": 2', text(preview))
+
+                    peaks = await session.call_tool(
+                        "prepare_spectrum_peaks",
+                        {"mz": [1.0, 2.0], "intensity": [2.0, 4.0],
+                         "normalization": "max"})
+                    self.assertFalse(peaks.isError, text(peaks))
+                    self.assertIn('"denominator": 4.0', text(peaks))
+
+                    # Neither call may have created a session/daemon lockfile.
+                    self.assertFalse(os.path.exists(lockfile))
+                    self.assertFalse(os.path.exists(lockfile + ".lock"))
+
+                    # A tool that needs Origin still connects (fake Origin here).
+                    forwarded = await session.call_tool("run_labtalk",
+                                                        {"script": "x = 1"})
+                    self.assertFalse(forwarded.isError, text(forwarded))
+                    self.assertIn("Executed successfully", text(forwarded))
+                    self.assertTrue(os.path.exists(lockfile))
+
+        try:
+            asyncio.run(exercise())
+        finally:
+            try:
+                if os.path.exists(lockfile):
+                    daemon_module.default_terminate_process(
+                        daemon_module.read_lockfile(lockfile).get("pid"))
+            except Exception:
+                pass
             for suffix in ("", ".lock"):
                 try:
                     os.remove(lockfile + suffix)

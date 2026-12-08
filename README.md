@@ -4,19 +4,19 @@
 
 **在 Windows 本机通过自然语言控制 Origin/OriginPro，生成可编辑科研图。**
 
-本项目将 Origin MCP 接口与中文绘图 Skill 打包为 Codex 本地插件，覆盖数据读取、原生绘图、样式调整、图片导出和 `.opju` 项目保存。当前版本为 **0.5.1**。完整插件与独立 Skill 均提供源文件，可按研究项目调整工作流程。
+本项目将 Origin MCP 接口与中文绘图 Skill 打包为 Codex 本地插件，覆盖数据读取、原生绘图、样式调整、图片导出和 `.opju` 项目保存。当前版本为 **0.5.14**。完整插件与独立 Skill 均提供源文件，可按研究项目调整工作流程。
 
-[安装指南](#安装完整插件) · [独立 Skill](#单独使用-skill) · [使用示例](#使用示例) · [验证与演示](#验证与演示) · [常见问题](#常见问题) · [下载 0.5.1 插件包](packages/origin-scientific-plotting-0.5.1.zip)
+[安装指南](#安装完整插件) · [独立 Skill](#单独使用-skill) · [使用示例](#使用示例) · [验证与演示](#验证与演示) · [常见问题](#常见问题) · [下载 0.5.14 插件包](packages/origin-scientific-plotting-0.5.14.zip)
 
 ## 功能范围
 
 | 工作内容 | 当前源码提供的工具或操作 |
 | --- | --- |
-| 数据读取与整理 | CSV/文本、Excel 导入；工作表读取与写入；列属性、排序、转置和工作表导出 |
-| 原生二维图形 | 散点、折线、折线加符号、柱形、条形、面积、直方图和箱线图；追加或移除曲线 |
+| 数据读取与整理 | CSV/文本、Excel 导入；工作表读取与写入；精确 Excel 区域导入、列属性、排序、转置和工作表导出 |
+| 原生二维图形 | 散点、折线、折线加符号、柱形、条形、面积、直方图和箱线图；支持按行绘制和叠加散点、折线、带符号折线和柱图 |
 | 图形细节 | 误差棒、坐标轴、字体、线条与符号、图例、注释、参考线、双 Y 轴与图层位置 |
 | 矩阵与颜色映射 | 矩阵数据、矩阵绘图和颜色映射；附 Viridis、Cividis 等调色板资源 |
-| 分析操作 | 曲线拟合、统计和数据变换；具体模型与方法由实际工具参数决定 |
+| 分析操作 | 曲线拟合、统计和数据变换；积分、微分和平滑输出到独立结果表 |
 | 保存与复用 | PNG/JPG/TIFF/BMP、PDF/EPS/EMF 导出；Origin 项目保存与加载；图形模板保存 |
 
 接口定义见[工作表](plugins/origin-scientific-plotting/server/src/origin_pro_mcp/tools/worksheet.py)、[图形](plugins/origin-scientific-plotting/server/src/origin_pro_mcp/tools/graph.py)、[样式](plugins/origin-scientific-plotting/server/src/origin_pro_mcp/tools/style.py)和[分析源码](plugins/origin-scientific-plotting/server/src/origin_pro_mcp/tools/analysis.py)。上表描述源码接口范围；全部图型、导入格式、拟合模型和样式在不同 Origin 版本上的组合尚未逐项验证。
@@ -44,7 +44,7 @@
 | Python 依赖 | 已验证 **MCP 1.29.1、pywin32 312、Pillow 12.3.0、originpro 1.1.15**；完整依赖见 `requirements.txt` |
 | Codex 与 Git | 本机可运行 `codex`、`git`，Codex CLI 提供 `plugin marketplace`与 `plugin add`命令 |
 
-插件包含服务源码和资源。Python 解释器、虚拟环境与 Origin 许可证由本机提供。依赖见[`server/requirements.txt`](plugins/origin-scientific-plotting/server/requirements.txt)，实机记录见[0.5.1 验证记录](plugins/origin-scientific-plotting/UPGRADE-STATUS.md)。
+插件包含服务源码和资源。Python 解释器、虚拟环境与 Origin 许可证由本机提供。依赖见[`server/requirements.txt`](plugins/origin-scientific-plotting/server/requirements.txt)，实机记录见[版本验证记录](plugins/origin-scientific-plotting/UPGRADE-STATUS.md)。
 
 ### 克隆并配置 Python
 
@@ -140,7 +140,7 @@ origin-plotting/
 
 ## 验证与演示
 
-0.5.1 在 OriginPro 2026 中验证了两条 XY 曲线及两组 Y 误差棒、矩阵等高线、数据回读、项目保存并重开，以及保存后会话正常退出。矩阵缺失值的着色和插值含义仍需核对。[0.5.1 验证记录](plugins/origin-scientific-plotting/UPGRADE-STATUS.md)
+0.5.14 在 OriginPro 2026 上通过 OriginExt 和传统 COM 验证了独立分析结果表、源表保护、按行绘图、模板、误差列绑定、批量预检和项目重开。[版本验证记录](plugins/origin-scientific-plotting/UPGRADE-STATUS.md)
 
 下表为 2026-10-08 的 0.1.2 演示记录。
 
@@ -192,7 +192,7 @@ python .\scripts\verify_distribution.py
 
 打包脚本同步独立 Skill 与内置 Skill，生成包含隐藏兼容清单的单目录 ZIP，并更新 `SHA256SUMS.json`。校验脚本检查文件哈希、两份 Skill 的一致性、上游源文件哈希与 ZIP 内容。
 
-配置脚本会写入本机 Python 路径和当前版本的 daemon 锁文件路径。分发完整性校验应在配置前运行。[0.5.1 插件包](packages/origin-scientific-plotting-0.5.1.zip)使用可移植的解释器占位配置。
+配置脚本会写入本机 Python 路径和当前版本的 daemon 锁文件路径。分发完整性校验应在配置前运行。[0.5.14 插件包](packages/origin-scientific-plotting-0.5.14.zip)使用可移植的解释器占位配置。
 
 ## 常见问题
 
@@ -218,6 +218,13 @@ python .\scripts\verify_distribution.py
 绘图服务源码和资源的 SHA-256 位于[`server/PROVENANCE.json`](plugins/origin-scientific-plotting/server/PROVENANCE.json)。依赖和验证范围见[来源说明](docs/PROVENANCE.md)。
 
 如需反馈问题，可提交[GitHub Issue](https://github.com/zychen427/origin-scientific-plotting/issues)，说明 Windows、Origin、Python 和插件版本、操作步骤及实际错误；附图或验证记录前，应去除无关的实验信息和个人路径。
+
+## 0.5.14 更新
+
+- 积分、微分和平滑创建独立结果表，保留输入表数据和列属性。
+- `create_graph` 和 `add_plot_to_graph` 支持指定包含端点的 `start_row` 和 `end_row`，用 `inspect_plot_bindings` 读回原生数据绑定与行范围。
+- 批量绘图先检查全部任务的工作表、列、行范围和模板，执行失败后返回未尝试的任务。
+- 纳入此前的工作表与矩阵读写修复、精确 Excel 导入、原生分析校验、导出保护和中文宋体与英文 Times New Roman 文本框默认样式。
 
 ## 0.5.1 更新
 
